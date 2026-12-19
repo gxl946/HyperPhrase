@@ -50,7 +50,7 @@ import java.util.Map;
  */
 final class SlideSelect {
     private static final String TAG = "XiaoAiInputCode";
-    private static final String SETTINGS_AUTHORITY = "io.github.gxl946.xiaoaiqsend.phrases";
+    private static final String SETTINGS_AUTHORITY = "io.github.gxl946.hyperphrase.phrases";
     private static final int MAX_TOKENS = 20000;
     private static final long LONG_PRESS_MS = 480L;
 

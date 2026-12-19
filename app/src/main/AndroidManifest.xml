@@ -33,7 +33,7 @@
 
         <provider
             android:name="com.doubao.xiaoai.inputcode.PhraseProvider"
-            android:authorities="io.github.gxl946.xiaoaiqsend.phrases"
+            android:authorities="io.github.gxl946.hyperphrase.phrases"
             android:exported="true" />
     </application>
 </manifest>

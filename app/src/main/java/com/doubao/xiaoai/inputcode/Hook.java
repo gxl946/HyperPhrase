@@ -80,7 +80,7 @@ public final class Hook extends XposedModule {
     private static final String TAG = "XiaoAiInputCode";
     private static final String TARGET_PACKAGE = "com.xiaomi.type";
     private static final String PHRASE_PACKAGE = "com.miui.phrase";
-    private static final String PROVIDER_URI = "content://io.github.gxl946.xiaoaiqsend.phrases";
+    private static final String PROVIDER_URI = "content://io.github.gxl946.hyperphrase.phrases";
     private static final String PHRASE_BRIDGE_URI = "content://miui.phrase/xiaoai_codes";
     private static final String SETTINGS_URI = PROVIDER_URI + "/settings";
     private static final String PHRASE_PREFS = "xiaoai_phrases";

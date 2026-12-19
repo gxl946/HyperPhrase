@@ -11,11 +11,11 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "io.github.gxl946.xiaoaiqsend"
+        applicationId = "io.github.gxl946.hyperphrase"
         minSdk = 33
         targetSdk = 35
-        versionCode = 27
-        versionName = "1.1.16"
+        versionCode = 28
+        versionName = "1.1.17"
     }
 
     signingConfigs {

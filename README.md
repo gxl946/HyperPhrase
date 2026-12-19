@@ -22,7 +22,7 @@
 
 ## 使用
 
-1. 安装 `HyperPhrase-1.1.16.apk`（见 GitHub Releases）。
+1. 安装 `HyperPhrase-1.1.17.apk`（见 GitHub Releases）。
 2. 在 LSPosed 中启用 **HyperPhrase**。
 3. 作用域勾选「超级小爱输入法」和「系统常用语」。
 4. 强制停止超级小爱输入法后重新唤起键盘。
@@ -42,6 +42,6 @@ APK 输出：`app/build/outputs/apk/release/app-release.apk`。
 
 ## 说明
 
-- 模块包名：`io.github.gxl946.xiaoaiqsend`
+- 模块包名：`io.github.gxl946.hyperphrase`
 - 作者：沮授大人（<https://www.coolapk.com/u/3044418>）
 - 更新地址：<https://github.com/gxl946/HyperPhrase>

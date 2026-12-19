@@ -12,7 +12,7 @@ import java.util.ArrayList;
 import java.util.Locale;
 
 public final class PhraseProvider extends ContentProvider {
-    public static final String AUTHORITY = "io.github.gxl946.xiaoaiqsend.phrases";
+    public static final String AUTHORITY = "io.github.gxl946.hyperphrase.phrases";
     private static final String PREFS = "phrases";
     private static final String KEY_LINES = "lines";
 
