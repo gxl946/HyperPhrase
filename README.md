@@ -1,4 +1,4 @@
-# HyperPhrase（小爱输入码）
+# HyperPhrase
 
 为小米超级小爱输入法增加「输入码 → 常用语」快捷发送能力的 LSPosed 模块。
 
@@ -22,26 +22,8 @@
 
 ## 使用
 
-1. 安装 `HyperPhrase-1.1.18.apk`（见 GitHub Releases）。
+1. 从 [Releases](https://github.com/Xposed-Modules-Repo/io.github.gxl946.hyperphrase/releases) 下载并安装 APK。
 2. 在 LSPosed 中启用 **HyperPhrase**。
 3. 作用域勾选「超级小爱输入法」和「系统常用语」。
 4. 强制停止超级小爱输入法后重新唤起键盘。
 5. 打开模块可以管理常用语和输入码。
-
-## 构建
-
-需要 JDK 21、Android SDK Platform 37 和 Build Tools 37.0.0。
-
-```bash
-export JAVA_HOME=/path/to/jdk21
-export ANDROID_HOME=/path/to/android-sdk
-./gradlew :app:assembleRelease
-```
-
-APK 输出：`app/build/outputs/apk/release/app-release.apk`。
-
-## 说明
-
-- 模块包名：`io.github.gxl946.hyperphrase`
-- 作者：沮授大人（<https://www.coolapk.com/u/3044418>）
-- 更新地址：<https://github.com/gxl946/HyperPhrase>
