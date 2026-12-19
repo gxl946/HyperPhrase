@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.gxl946.hyperphrase"
         minSdk = 33
         targetSdk = 35
-        versionCode = 37
-        versionName = "1.1.26"
+        versionCode = 38
+        versionName = "1.1.27"
     }
 
     signingConfigs {
@@ -29,8 +29,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             signingConfig = signingConfigs.getByName("xiaoai")
         }
         debug {
