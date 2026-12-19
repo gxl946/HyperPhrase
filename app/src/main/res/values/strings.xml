@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HyperPhrase</string>
+    <string name="app_description">为超级小爱输入法增加输入码快捷短语：输入指定输入码后，候选栏弹出对应短语，点选即可上屏。</string>
+</resources>

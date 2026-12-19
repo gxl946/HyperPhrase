@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 白色圆角方块底板 -->
+    <path
+        android:pathData="M32,8 L76,8 A24,24 0 0 1 100,32 L100,76 A24,24 0 0 1 76,100 L32,100 A24,24 0 0 1 8,76 L8,32 A24,24 0 0 1 32,8 Z"
+        android:strokeColor="#DCE8FB"
+        android:strokeWidth="1.4">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="16"
+                android:startY="6"
+                android:endX="94"
+                android:endY="104"
+                android:type="linear">
+                <item android:color="#FFFFFFFF" android:offset="0.0" />
+                <item android:color="#FFF1F6FF" android:offset="0.55" />
+                <item android:color="#FFE8F1FF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- 蓝青渐变对话气泡 -->
+    <path android:pathData="M41,27 L67,27 A17,17 0 0 1 84,44 L84,56 A17,17 0 0 1 67,73 L41,73 A17,17 0 0 1 24,56 L24,44 A17,17 0 0 1 41,27 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="28"
+                android:startY="27"
+                android:endX="84"
+                android:endY="84"
+                android:type="linear">
+                <item android:color="#FF43AEFF" android:offset="0.0" />
+                <item android:color="#FF1680FF" android:offset="0.45" />
+                <item android:color="#FF12B8E6" android:offset="0.80" />
+                <item android:color="#FF1AD7B8" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- 气泡尾巴（圆角三角） -->
+    <path
+        android:pathData="M35,67 L33,83 L51,72 Z"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="28"
+                android:startY="27"
+                android:endX="84"
+                android:endY="84"
+                android:type="linear">
+                <item android:color="#FF43AEFF" android:offset="0.0" />
+                <item android:color="#FF1680FF" android:offset="0.45" />
+                <item android:color="#FF12B8E6" android:offset="0.80" />
+                <item android:color="#FF1AD7B8" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="28"
+                android:startY="27"
+                android:endX="84"
+                android:endY="84"
+                android:type="linear">
+                <item android:color="#FF43AEFF" android:offset="0.0" />
+                <item android:color="#FF1680FF" android:offset="0.45" />
+                <item android:color="#FF12B8E6" android:offset="0.80" />
+                <item android:color="#FF1AD7B8" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- 气泡内的常用语横条 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M39.25,41 L64.75,41 A3.25,3.25 0 0 1 68,44.25 L68,44.25 A3.25,3.25 0 0 1 64.75,47.5 L39.25,47.5 A3.25,3.25 0 0 1 36,44.25 L36,44.25 A3.25,3.25 0 0 1 39.25,41 Z M39.25,54 L54.75,54 A3.25,3.25 0 0 1 58,57.25 L58,57.25 A3.25,3.25 0 0 1 54.75,60.5 L39.25,60.5 A3.25,3.25 0 0 1 36,57.25 L36,57.25 A3.25,3.25 0 0 1 39.25,54 Z" />
+</vector>
