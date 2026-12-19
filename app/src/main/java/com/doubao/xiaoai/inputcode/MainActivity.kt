@@ -715,165 +715,145 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun FunctionsPage(innerPadding: PaddingValues) {
-        val scrollBehavior = MiuixScrollBehavior()
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .scrollEndHaptic()
-                .overScrollVertical()
-                .nestedScroll(scrollBehavior.nestedScrollConnection)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp),
-            contentPadding = PaddingValues(
-                top = innerPadding.calculateTopPadding(),
-                bottom = innerPadding.calculateBottomPadding(),
-            ),
-            overscrollEffect = null,
         ) {
-            item {
-                Card(
-                    modifier = Modifier
-                        .padding(top = 12.dp)
-                        .fillMaxWidth(),
-                ) {
-                    SwitchPreference(
-                        title = "输入码快捷发送",
-                        summary = "输入常用语对应的输入码后，候选栏显示并可直接上屏常用语",
-                        checked = uiState.codesEnabled,
-                        onCheckedChange = { value ->
-                            uiState = uiState.copy(codesEnabled = value)
-                            saveSettings()
-                        },
-                    )
-                }
-                Card(
-                    modifier = Modifier
-                        .padding(top = 12.dp)
-                        .fillMaxWidth(),
-                ) {
-                    SwitchPreference(
-                        title = "滑动选词",
-                        summary = "长按剪贴板或输入法剪贴板条进入滑词面板，逐字选取并实时同步上屏",
-                        checked = uiState.slideEnabled,
-                        onCheckedChange = { value ->
-                            uiState = uiState.copy(slideEnabled = value)
-                            saveSettings()
-                        },
-                    )
-                }
-                Card(
-                    modifier = Modifier
-                        .padding(top = 12.dp)
-                        .fillMaxWidth(),
-                ) {
-                    Column {
-                        ArrowPreference(
-                            title = "重启作用域",
-                            summary = "需要 Root 权限（在 KernelSU 超级用户里授权本应用）· 强制结束超级小爱输入法和系统常用语，让模块与设置立即生效",
-                            onClick = { restartScope() },
-                        )
-                        HorizontalDivider(modifier = Modifier.padding(start = 16.dp))
-                        ArrowPreference(
-                            title = "当前数据",
-                            summary = "共 ${uiState.phrases.size} 条常用语 · ${uiState.codes.size} 个输入码",
-                            onClick = { refreshData() },
-                        )
-                    }
-                }
-                Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(innerPadding.calculateTopPadding() + 12.dp))
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth(),
+            ) {
+                SwitchPreference(
+                    title = "输入码快捷发送",
+                    summary = "输入常用语对应的输入码后，候选栏显示并可直接上屏常用语",
+                    checked = uiState.codesEnabled,
+                    onCheckedChange = { value ->
+                        uiState = uiState.copy(codesEnabled = value)
+                        saveSettings()
+                    },
+                )
             }
+            Card(
+                modifier = Modifier
+                    .padding(top = 12.dp)
+                    .fillMaxWidth(),
+            ) {
+                SwitchPreference(
+                    title = "滑动选词",
+                    summary = "长按剪贴板或输入法剪贴板条进入滑词面板，逐字选取并实时同步上屏",
+                    checked = uiState.slideEnabled,
+                    onCheckedChange = { value ->
+                        uiState = uiState.copy(slideEnabled = value)
+                        saveSettings()
+                    },
+                )
+            }
+            Card(
+                modifier = Modifier
+                    .padding(top = 12.dp)
+                    .fillMaxWidth(),
+            ) {
+                Column {
+                    ArrowPreference(
+                        title = "重启作用域",
+                        summary = "需要 Root 权限（在 KernelSU 超级用户里授权本应用）· 强制结束超级小爱输入法和系统常用语，让模块与设置立即生效",
+                        onClick = { restartScope() },
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(start = 16.dp))
+                    ArrowPreference(
+                        title = "当前数据",
+                        summary = "共 ${uiState.phrases.size} 条常用语 · ${uiState.codes.size} 个输入码",
+                        onClick = { refreshData() },
+                    )
+                }
+            }
+            Spacer(Modifier.height(innerPadding.calculateBottomPadding() + 140.dp))
         }
     }
 
     @Composable
     private fun AboutPage(innerPadding: PaddingValues) {
-        val scrollBehavior = MiuixScrollBehavior()
         val uriHandler = LocalUriHandler.current
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .scrollEndHaptic()
-                .overScrollVertical()
-                .nestedScroll(scrollBehavior.nestedScrollConnection)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp),
-            contentPadding = PaddingValues(
-                top = innerPadding.calculateTopPadding(),
-                bottom = innerPadding.calculateBottomPadding() + 112.dp,
-            ),
-            overscrollEffect = null,
         ) {
-            item {
-                Card(
+            Spacer(Modifier.height(innerPadding.calculateTopPadding() + 12.dp))
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth(),
+            ) {
+                Column(
                     modifier = Modifier
-                        .padding(top = 12.dp)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 26.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 26.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.ic_launcher),
-                            contentDescription = "HyperPhrase",
-                            modifier = Modifier.size(76.dp),
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = "HyperPhrase",
-                            fontSize = 21.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = colorScheme.onSurface,
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "版本 1.1.21 · Xposed 模块",
-                            fontSize = 12.5.sp,
-                            color = colorScheme.onSurfaceVariantSummary,
-                        )
-                        Spacer(Modifier.height(14.dp))
-                        Text(
-                            text = "为超级小爱输入法增加输入码快捷短语与滑动选词，让常用语输入更顺手",
-                            fontSize = 13.5.sp,
-                            color = colorScheme.onSurfaceVariantSummary,
-                            textAlign = TextAlign.Center,
-                            lineHeight = 20.sp,
-                        )
-                    }
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_launcher),
+                        contentDescription = "HyperPhrase",
+                        modifier = Modifier.size(76.dp),
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "HyperPhrase",
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "版本 1.1.25 · Xposed 模块",
+                        fontSize = 12.5.sp,
+                        color = colorScheme.onSurfaceVariantSummary,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        text = "为超级小爱输入法增加输入码快捷短语与滑动选词，让常用语输入更顺手",
+                        fontSize = 13.5.sp,
+                        color = colorScheme.onSurfaceVariantSummary,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 20.sp,
+                    )
                 }
-                Card(
-                    modifier = Modifier
-                        .padding(top = 12.dp)
-                        .fillMaxWidth(),
-                ) {
-                    Column {
-                        InfoItem("功能", "输入码快捷发送 · 滑动选词 · 常用语双向同步")
-                        InfoDivider()
-                        InfoItem("适配应用", "超级小爱输入法 · 系统常用语")
-                        InfoDivider()
-                        InfoItem("界面模板", "KernelSU-Style-UI-Kit · Miuix Compose")
-                        InfoDivider()
-                        InfoItem(
-                            title = "更新地址",
-                            value = "github.com/gxl946/HyperPhrase",
-                            onClick = { uriHandler.openUri(UPDATE_URL) },
-                        )
-                        InfoDivider()
-                        InfoItem(
-                            title = "作者",
-                            value = "沮授大人",
-                            onClick = { uriHandler.openUri(AUTHOR_URL) },
-                        )
-                        InfoDivider()
-                        InfoItem(
-                            title = "Bug 反馈群",
-                            value = "HyperPhrase反馈群（点击加入群聊）",
-                            onClick = { uriHandler.openUri(FEEDBACK_URL) },
-                        )
-                    }
-                }
-                Spacer(Modifier.height(24.dp))
             }
+            Card(
+                modifier = Modifier
+                    .padding(top = 12.dp)
+                    .fillMaxWidth(),
+            ) {
+                Column {
+                    InfoItem("功能", "输入码快捷发送 · 滑动选词 · 常用语双向同步")
+                    InfoDivider()
+                    InfoItem(
+                        title = "作者",
+                        value = "沮授大人",
+                        onClick = { uriHandler.openUri(AUTHOR_URL) },
+                    )
+                    InfoDivider()
+                    InfoItem(
+                        title = "更新地址",
+                        value = "github.com/gxl946/HyperPhrase",
+                        onClick = { uriHandler.openUri(UPDATE_URL) },
+                    )
+                    InfoDivider()
+                    InfoItem(
+                        title = "Bug 反馈群",
+                        value = "HyperPhrase反馈群（点击加入群聊）",
+                        onClick = { uriHandler.openUri(FEEDBACK_URL) },
+                    )
+                    InfoDivider()
+                    InfoItem("适配应用", "超级小爱输入法 · 系统常用语")
+                    InfoDivider()
+                    InfoItem("界面模板", "KernelSU-Style-UI-Kit · Miuix Compose")
+                }
+            }
+            Spacer(Modifier.height(innerPadding.calculateBottomPadding() + 140.dp))
         }
     }
 
@@ -947,5 +927,9 @@ class MainActivity : ComponentActivity() {
         )
     }
 }
+
+
+
+
 
 
