@@ -2376,6 +2376,7 @@ public final class Hook extends XposedModule {
             activePhraseOverlay = pw;
             pw.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             pw.setOutsideTouchable(false);
+            pw.setTouchModal(false);
             pw.setTouchable(true);
             pw.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
             pw.setOnDismissListener(() -> {
