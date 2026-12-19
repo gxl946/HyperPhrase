@@ -808,7 +808,7 @@ class MainActivity : ComponentActivity() {
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "版本 1.1.27 · Xposed 模块",
+                        text = "版本 1.1.28 · Xposed 模块",
                         fontSize = 12.5.sp,
                         color = colorScheme.onSurfaceVariantSummary,
                     )
@@ -828,7 +828,7 @@ class MainActivity : ComponentActivity() {
                     .fillMaxWidth(),
             ) {
                 Column {
-                    InfoItem("功能", "输入码快捷发送 · 滑动选词 · 常用语双向同步")
+                    InfoItem("功能", "输入码快捷发送 · 滑动选词 · 系统常用语管理")
                     InfoDivider()
                     InfoItem(
                         title = "作者",
