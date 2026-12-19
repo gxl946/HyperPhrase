@@ -130,6 +130,7 @@ class MainActivity : ComponentActivity() {
         private const val PHRASE_URI = "content://miui.phrase"
         private const val AUTHOR_URL = "https://www.coolapk.com/u/3044418"
         private const val UPDATE_URL = "https://github.com/gxl946/HyperPhrase"
+        private const val FEEDBACK_URL = "https://qun.qq.com/universal-share/share?ac=1&authKey=3glWXMK30TPmlip84oP52zsxukgSoUH%2FVIVKqKMgRsRESNZJVCENBwPdnbY321Lr&busi_data=eyJncm91cENvZGUiOiIzMDg4NzA0MDUiLCJ0b2tlbiI6ImtHM3NiakI3RDR1MDhRY09vTlhOZ3Z6cFB6TWZsc21TTHRjbWJIeVJGUG1TTVFtOHJuWnB5aW1oczdwaEx3Y0ciLCJ1aW4iOiIyNzUzMzMwNDg0In0%3D&data=Z1OASOWcNoYdx7R49UpyX2cCOqWRiUaLI8MaoOZDyu_r6PxY0ZzRyIWwo39ILEFL6yYV32mTfh48lYS_EVmYGw&svctype=4&tempid=h5_group_info"
     }
 
     private var uiState by mutableStateOf(UiState())
@@ -826,7 +827,7 @@ class MainActivity : ComponentActivity() {
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "版本 1.1.19 · Xposed 模块",
+                            text = "版本 1.1.20 · Xposed 模块",
                             fontSize = 12.5.sp,
                             color = colorScheme.onSurfaceVariantSummary,
                         )
@@ -862,6 +863,12 @@ class MainActivity : ComponentActivity() {
                             title = "作者",
                             value = "沮授大人",
                             onClick = { uriHandler.openUri(AUTHOR_URL) },
+                        )
+                        InfoDivider()
+                        InfoItem(
+                            title = "Bug 反馈群",
+                            value = "HyperPhrase反馈群（点击加入群聊）",
+                            onClick = { uriHandler.openUri(FEEDBACK_URL) },
                         )
                     }
                 }
@@ -940,3 +947,4 @@ class MainActivity : ComponentActivity() {
         )
     }
 }
+
