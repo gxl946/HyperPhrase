@@ -772,12 +772,6 @@ class MainActivity : ComponentActivity() {
                         )
                         HorizontalDivider(modifier = Modifier.padding(start = 16.dp))
                         ArrowPreference(
-                            title = "立即同步系统常用语",
-                            summary = "从系统常用语重新读取，外部修改也会同步过来",
-                            onClick = { refreshData() },
-                        )
-                        HorizontalDivider(modifier = Modifier.padding(start = 16.dp))
-                        ArrowPreference(
                             title = "当前数据",
                             summary = "共 ${uiState.phrases.size} 条常用语 · ${uiState.codes.size} 个输入码",
                             onClick = { refreshData() },
@@ -832,7 +826,7 @@ class MainActivity : ComponentActivity() {
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "版本 1.1.17 · Xposed 模块",
+                            text = "版本 1.1.18 · Xposed 模块",
                             fontSize = 12.5.sp,
                             color = colorScheme.onSurfaceVariantSummary,
                         )

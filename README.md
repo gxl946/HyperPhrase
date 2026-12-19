@@ -22,7 +22,7 @@
 
 ## 使用
 
-1. 安装 `HyperPhrase-1.1.17.apk`（见 GitHub Releases）。
+1. 安装 `HyperPhrase-1.1.18.apk`（见 GitHub Releases）。
 2. 在 LSPosed 中启用 **HyperPhrase**。
 3. 作用域勾选「超级小爱输入法」和「系统常用语」。
 4. 强制停止超级小爱输入法后重新唤起键盘。
