@@ -808,7 +808,7 @@ class MainActivity : ComponentActivity() {
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "版本 1.1.25 · Xposed 模块",
+                        text = "版本 1.1.26 · Xposed 模块",
                         fontSize = 12.5.sp,
                         color = colorScheme.onSurfaceVariantSummary,
                     )

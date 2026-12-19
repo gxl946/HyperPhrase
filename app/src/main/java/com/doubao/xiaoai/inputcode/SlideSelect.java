@@ -84,7 +84,8 @@ final class SlideSelect {
     static void onStartInputView(InputMethodService service) {
         if (service == null) return;
         currentService = service;
-        Log.i(TAG, "SlideSelect.onStartInputView v3 called panel=" + (panel != null));
+        Log.i(TAG, "SlideSelect.onStartInputView v3 called panel=" + (panel != null)
+                + " hostAttached=" + (panelHost != null && panelHost.isAttachedToWindow()));
         try {
             slideEnabled = isSlideEnabled(service);
             if (!slideEnabled) {
@@ -132,6 +133,7 @@ final class SlideSelect {
         if (wordLayout != null) wordLayout.clearSelection();
         syncLivePreview("");
         if (panel != null) panel.setVisibility(View.VISIBLE);
+        bringPanelToFront();
         Log.i(TAG, "slide selection cleared and preview removed");
     }
 
@@ -156,7 +158,6 @@ final class SlideSelect {
     private static void ensureInstalled(final InputMethodService service) {
         if (!(service instanceof Context)) return;
         final Context ctx = service;
-        if (panel != null) return;
         Dialog dialog = service.getWindow();
         if (dialog == null) return;
         Window win = dialog.getWindow();
@@ -164,6 +165,37 @@ final class SlideSelect {
         View decor = win.getDecorView();
         if (!(decor instanceof ViewGroup)) return;
         ViewGroup root = (ViewGroup) decor;
+
+        if (panel != null && panelHost != null) {
+            if (panelHost.getParent() == root) return;
+            // 输入法窗口 DecorView 被重建后，旧宿主仍挂在已废弃的根视图上；
+            // 这里把宿主重新挂到当前 DecorView，避免面板“已显示但实际不可见/不可触摸”。
+            Log.i(TAG, "slide panel host reattach oldParent="
+                    + (panelHost.getParent() == null ? "null"
+                    : panelHost.getParent().getClass().getSimpleName()));
+            if (panelHost.getParent() instanceof ViewGroup) {
+                ((ViewGroup) panelHost.getParent()).removeView(panelHost);
+            }
+            try {
+                root.addView(panelHost, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                bringPanelToFront();
+            } catch (Throwable t) {
+                Log.e(TAG, "reattach slide panel failed", t);
+            }
+            return;
+        }
+        if (panel != null || panelHost != null) {
+            // 宿主与面板状态不完整，清掉残留引用后重建
+            if (panelHost != null && panelHost.getParent() instanceof ViewGroup) {
+                ((ViewGroup) panelHost.getParent()).removeView(panelHost);
+            }
+            panel = null;
+            panelHost = null;
+            wordLayout = null;
+            titleView = null;
+            subtitleView = null;
+        }
 
         final boolean night = (ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
@@ -313,8 +345,22 @@ final class SlideSelect {
             return;
         }
         panel = overlay;
+        bringPanelToFront();
 
         clipboardManager = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+    }
+
+    private static void bringPanelToFront() {
+        try {
+            if (panelHost != null && panelHost.getParent() instanceof ViewGroup) {
+                ((ViewGroup) panelHost.getParent()).bringChildToFront(panelHost);
+            }
+            if (panel != null && panel.getParent() instanceof ViewGroup) {
+                ((ViewGroup) panel.getParent()).bringChildToFront(panel);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "bring slide panel front failed", t);
+        }
     }
 
     private static FrameLayout.LayoutParams buildPanelLayoutParams(Context ctx, InputMethodService service, int decorHeight) {
@@ -593,16 +639,20 @@ final class SlideSelect {
     private static void showPanelWithText(String text, String source) {
         try {
             InputMethodService svc = currentService;
-            if (svc == null || panel == null) return;
+            if (svc == null) return;
             if (!slideEnabled) return;
             if (text == null) return;
+            ensureInstalled(svc);
+            if (panel == null) return;
+            if (panelHost == null || panelHost.getParent() == null) {
+                Log.i(TAG, "slide panel not attached, skip show from " + source);
+                return;
+            }
             pressText = text;
             populate(text);
             updatePanelLayout(svc);
             panel.setVisibility(View.VISIBLE);
-            if (panel.getParent() instanceof ViewGroup) {
-                ((ViewGroup) panel.getParent()).bringChildToFront(panel);
-            }
+            bringPanelToFront();
             Log.i(TAG, "slide panel shown from " + source + " len=" + text.length());
         } catch (Throwable t) {
             Log.e(TAG, "show panel failed source=" + source, t);
