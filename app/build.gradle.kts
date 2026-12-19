@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.gxl946.hyperphrase"
         minSdk = 33
         targetSdk = 35
-        versionCode = 31
-        versionName = "1.1.20"
+        versionCode = 32
+        versionName = "1.1.21"
     }
 
     signingConfigs {
@@ -79,4 +79,5 @@ dependencies {
 
     compileOnly(files("libs/api-102.0.0.jar"))
 }
+
 
