@@ -7,6 +7,7 @@ import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -45,6 +46,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,9 +73,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -82,6 +87,7 @@ import com.example.kernelsustyleuikit.R
 import com.example.kernelsustyleuikit.ui.component.FloatingBottomBar
 import com.example.kernelsustyleuikit.ui.component.FloatingBottomBarItem
 import com.example.kernelsustyleuikit.ui.theme.XiaoAiTheme
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -102,6 +108,7 @@ import top.yukonga.miuix.kmp.icon.extended.Edit
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
@@ -141,7 +148,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        pushLegacyModuleLines()
+        clearLegacyModuleLines()
         handleIntent(intent)
         refreshData()
         setContent {
@@ -198,44 +205,38 @@ class MainActivity : ComponentActivity() {
         if (res != null) {
             val words = res.getStringArrayList("words")
             val ids = res.getLongArray("ids")
+            val phraseCodes = res.getStringArrayList("codes")
             if (words != null && ids != null) {
                 val n = minOf(words.size, ids.size)
                 for (i in 0 until n) {
-                    list.add(PhraseEntry(ids[i], words[i], findCodeForPhrase(codes, words[i])))
+                    val code = if (phraseCodes != null && i < phraseCodes.size) {
+                        phraseCodes[i] ?: ""
+                    } else {
+                        findCodeForPhrase(codes, words[i])
+                    }
+                    list.add(PhraseEntry(ids[i], words[i], code))
                 }
             }
         }
-        getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE).edit()
-            .putString(PHRASE_KEY_LINES, buildLines(codes)).apply()
         uiState = UiState(list, codes, codesEnabled, slideEnabled, loaded = true)
     }
 
     private fun findCodeForPhrase(codes: Map<String, String>, words: String?): String {
+        val target = normalizePhrase(words)
+        if (target.isEmpty()) return ""
         for ((k, v) in codes) {
-            if (words != null && words == v) return k
+            if (target == normalizePhrase(v)) return k
         }
         return ""
     }
 
-    private fun pushLegacyModuleLines() {
+    // 旧版本遗留在 SharedPreferences 里的 lines 只用于早期迁移，已停用；
+    // 不能再回写到 xiaoai_sync，否则会把系统里删除的常用语重新恢复出来。
+    private fun clearLegacyModuleLines() {
         try {
             val appSp = getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE)
-            val lines = appSp.getString(PHRASE_KEY_LINES, "") ?: return
-            if (lines.trim().isEmpty()) return
-            val current = parseLines(queryBridgeLines())
-            val sb = StringBuilder()
-            for ((k, v) in parseLines(lines)) {
-                val codeExists = current.containsKey(k)
-                val phraseExists = current.containsValue(v)
-                if (!codeExists && !phraseExists) {
-                    current[k] = v
-                    if (sb.isNotEmpty()) sb.append('\n')
-                    sb.append(k).append('=').append(v)
-                }
-            }
-            if (sb.isNotEmpty()) {
-                val args = Bundle().apply { putString("lines", sb.toString()) }
-                contentResolver.call(Uri.parse(PHRASE_URI), "xiaoai_sync", null, args)
+            if (!appSp.getString(PHRASE_KEY_LINES, "").isNullOrEmpty()) {
+                appSp.edit().remove(PHRASE_KEY_LINES).apply()
             }
         } catch (_: Throwable) {
         }
@@ -258,24 +259,68 @@ class MainActivity : ComponentActivity() {
 
     private fun parseLines(text: String?): LinkedHashMap<String, String> {
         val map = LinkedHashMap<String, String>()
-        if (text == null) return map
-        for (raw in text.split(Regex("\\r?\\n"))) {
-            val line = raw.trim()
-            if (line.isEmpty() || line.startsWith("#")) continue
-            val eq = line.indexOf('=')
-            if (eq <= 0) continue
-            val code = line.substring(0, eq).trim().lowercase(Locale.ROOT)
-            val phrase = line.substring(eq + 1).trim()
+        if (text.isNullOrEmpty()) return map
+        var currentCode: String? = null
+        val currentValue = StringBuilder()
+        fun flush() {
+            val code = currentCode ?: return
+            val phrase = normalizePhrase(decodePhraseValue(currentValue.toString()))
             if (code.isNotEmpty() && phrase.isNotEmpty()) map[code] = phrase
+            currentCode = null
+            currentValue.setLength(0)
         }
+        for (raw in text.split("\n")) {
+            val line = raw.removeSuffix("\r")
+            val eq = line.indexOf('=')
+            if (eq > 0 && isCodeKey(line.substring(0, eq))) {
+                flush()
+                currentCode = line.substring(0, eq).trim().lowercase(Locale.ROOT)
+                currentValue.append(line.substring(eq + 1))
+            } else if (currentCode != null) {
+                currentValue.append('\n').append(line)
+            }
+        }
+        flush()
         return map
+    }
+
+    private fun isCodeKey(raw: String): Boolean {
+        val key = raw.trim()
+        if (key.isEmpty()) return false
+        return key.all { c ->
+            val lower = c.lowercaseChar()
+            lower in 'a'..'z' || lower in '0'..'9' || lower == '\'' || lower == '_' || lower == '-'
+        }
+    }
+
+    private fun normalizePhrase(phrase: String?): String {
+        return (phrase ?: "").replace("\r\n", "\n").replace('\r', '\n').trim()
+    }
+
+    private fun encodePhraseValue(phrase: String): String {
+        return "b64:" + Base64.encodeToString(phrase.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
+    }
+
+    private fun decodePhraseValue(raw: String): String {
+        val value = raw.trim()
+        if (value.startsWith("b64:")) {
+            return try {
+                String(Base64.decode(value.substring(4), Base64.DEFAULT), StandardCharsets.UTF_8)
+            } catch (_: Throwable) {
+                value
+            }
+        }
+        return value
     }
 
     private fun buildLines(map: Map<String, String>): String {
         val sb = StringBuilder()
         for ((k, v) in map) {
+            val code = k.trim().lowercase(Locale.ROOT)
+            val phrase = normalizePhrase(v)
+            if (code.isEmpty() || phrase.isEmpty()) continue
             if (sb.isNotEmpty()) sb.append('\n')
-            sb.append(k).append('=').append(v)
+            sb.append(code).append('=').append(encodePhraseValue(phrase))
         }
         return sb.toString()
     }
@@ -345,7 +390,8 @@ class MainActivity : ComponentActivity() {
             }
             val res = contentResolver.call(Uri.parse(PHRASE_URI), "xiaoai_upsert_phrase", null, args)
             val ok = res?.getBoolean("ok", false) == true
-            Toast.makeText(this, if (ok) "已保存" else "保存失败，请重试", Toast.LENGTH_SHORT).show()
+            val failMsg = res?.getString("message")?.takeIf { it.isNotBlank() } ?: "保存失败，请重试"
+            Toast.makeText(this, if (ok) "已保存" else failMsg, Toast.LENGTH_SHORT).show()
         } catch (t: Throwable) {
             Toast.makeText(this, "保存失败：${t.message}", Toast.LENGTH_SHORT).show()
         }
@@ -382,10 +428,14 @@ class MainActivity : ComponentActivity() {
 
         Scaffold(
             topBar = {
-                TopAppBar(
-                    title = tabTitles[selectedTab.coerceIn(0, 2)],
-                    color = colorScheme.surface,
-                )
+                if (selectedTab == 0) {
+                    PhrasesTopBar()
+                } else {
+                    TopAppBar(
+                        title = tabTitles[selectedTab.coerceIn(0, 2)],
+                        color = colorScheme.surface,
+                    )
+                }
             },
             bottomBar = {
                 Box(modifier = Modifier.fillMaxWidth()) {
@@ -483,6 +533,61 @@ class MainActivity : ComponentActivity() {
                         },
                     )
                 }
+            }
+        }
+    }
+
+    // 常用语页顶栏：标题「常用语」右侧紧跟数据小字（数字用主题色高亮），点击小字刷新
+    @Composable
+    private fun PhrasesTopBar() {
+        val phraseCount = uiState.phrases.size
+        val codeCount = uiState.phrases.mapNotNull { it.code.trim().takeIf { c -> c.isNotEmpty() } }.distinct().size
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colorScheme.surface)
+                .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Top))
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal)),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 52.dp)
+                    .padding(horizontal = 26.dp)
+                    .padding(bottom = 4.dp),
+            ) {
+                Text(
+                    text = "常用语",
+                    color = colorScheme.onSurface,
+                    fontSize = MiuixTheme.textStyles.title1.fontSize,
+                    fontWeight = FontWeight.Normal,
+                    softWrap = false,
+                    modifier = Modifier.alignByBaseline(),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = buildAnnotatedString {
+                        append("共 ")
+                        withStyle(SpanStyle(color = colorScheme.primary, fontWeight = FontWeight.SemiBold)) {
+                            append(phraseCount.toString())
+                        }
+                        append(" 条常用语 · ")
+                        withStyle(SpanStyle(color = colorScheme.primary, fontWeight = FontWeight.SemiBold)) {
+                            append(codeCount.toString())
+                        }
+                        append(" 个输入码")
+                    },
+                    color = colorScheme.onSurfaceVariantSummary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .alignByBaseline()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { refreshData() }
+                        .padding(vertical = 2.dp),
+                )
             }
         }
     }
@@ -688,22 +793,25 @@ class MainActivity : ComponentActivity() {
                     )
                     if (item.code.isNotBlank()) {
                         Spacer(Modifier.height(5.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
+                        Row {
+                            Text(
+                                text = item.code,
                                 modifier = Modifier
+                                    .alignByBaseline()
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(colorScheme.secondaryContainer)
                                     .padding(horizontal = 6.dp, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    text = item.code,
-                                    fontSize = 12.sp,
-                                    color = colorScheme.primary,
-                                )
-                            }
-                            Text(
-                                text = "  输入码",
                                 fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                color = colorScheme.primary,
+                            )
+                            Text(
+                                text = "输入码",
+                                modifier = Modifier
+                                    .padding(start = 6.dp)
+                                    .alignByBaseline(),
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
                                 color = colorScheme.onSurfaceVariantSummary,
                             )
                         }
@@ -756,19 +864,11 @@ class MainActivity : ComponentActivity() {
                     .padding(top = 12.dp)
                     .fillMaxWidth(),
             ) {
-                Column {
-                    ArrowPreference(
-                        title = "重启作用域",
-                        summary = "需要 Root 权限（在 KernelSU 超级用户里授权本应用）· 强制结束超级小爱输入法和系统常用语，让模块与设置立即生效",
-                        onClick = { restartScope() },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(start = 16.dp))
-                    ArrowPreference(
-                        title = "当前数据",
-                        summary = "共 ${uiState.phrases.size} 条常用语 · ${uiState.codes.size} 个输入码",
-                        onClick = { refreshData() },
-                    )
-                }
+                ArrowPreference(
+                    title = "重启作用域",
+                    summary = "需要 Root 权限（在 KernelSU 超级用户里授权本应用）· 强制结束超级小爱输入法和系统常用语，让模块与设置立即生效",
+                    onClick = { restartScope() },
+                )
             }
             Spacer(Modifier.height(innerPadding.calculateBottomPadding() + 140.dp))
         }
@@ -776,6 +876,12 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun AboutPage(innerPadding: PaddingValues) {
+        val context = LocalContext.current
+        val versionName = remember {
+            runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName
+            }.getOrNull().orEmpty()
+        }
         val uriHandler = LocalUriHandler.current
         Column(
             modifier = Modifier
@@ -808,7 +914,7 @@ class MainActivity : ComponentActivity() {
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "版本 1.1.28 · Xposed 模块",
+                        text = if (versionName.isNotBlank()) "版本 $versionName · Xposed 模块" else "Xposed 模块",
                         fontSize = 12.5.sp,
                         color = colorScheme.onSurfaceVariantSummary,
                     )

@@ -2,6 +2,8 @@ package com.doubao.xiaoai.inputcode;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.res.Configuration;
@@ -23,6 +25,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.Editable;
+import android.text.InputFilter;
 import android.text.Selection;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -30,10 +33,12 @@ import android.text.TextUtils;
 import android.text.style.UnderlineSpan;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.util.Base64;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.Window;
 import android.inputmethodservice.InputMethodService;
 import android.view.WindowManager;
@@ -46,9 +51,11 @@ import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.SurroundingText;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.PopupWindow;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -68,6 +75,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -85,18 +94,36 @@ public final class Hook extends XposedModule {
     private static final String SETTINGS_URI = PROVIDER_URI + "/settings";
     private static final String PHRASE_PREFS = "xiaoai_phrases";
     private static final String PHRASE_KEY_LINES = "lines";
+    private static final String PHRASE_KEY_IDS = "code_ids";
     private static final String MARKER = "__XIAOAI_INPUT_CODE__";
     private static final long CACHE_MS = 1500L;
+    private static final long PENDING_BIND_TTL_MS = 30000L;
 
     private static volatile Map<String, String> cachedPhrases = Collections.emptyMap();
+    private static volatile Map<String, Long> cachedCodeIds = Collections.emptyMap();
+    private static volatile Map<Long, String> cachedIdCodes = Collections.emptyMap();
     private static volatile long lastLoadAt = 0L;
     private static volatile long lastQueryErrorAt = 0L;
     private static volatile String lastLoggedCode = "";
+    private static volatile String lastDedupedLines = null;
+
+    private static final class PendingBind {
+        final String code;
+        final long at;
+
+        PendingBind(String code, long at) {
+            this.code = code;
+            this.at = at;
+        }
+    }
+
+    private static final Map<String, PendingBind> PENDING_NEW_BINDS = new LinkedHashMap<>();
     private static final Map<Object, PhraseCodeState> EDITOR_STATES = new WeakHashMap<>();
     private static volatile boolean clipboardPanelHooked = false;
     private static volatile String clipboardHookLastNote = "";
     private static volatile InputMethodService activeImeService = null;
     private static volatile PopupWindow activePhraseOverlay = null;
+    private static volatile Dialog activePhraseDialog = null;
     private static volatile EditText overlayActiveField = null;
     private static volatile EditText overlayCodeEdit = null;
     private static volatile EditText overlayComposingField = null;
@@ -106,13 +133,38 @@ public final class Hook extends XposedModule {
     private volatile boolean overlayInputHooked = false;
     private static volatile InputMethodService overlayImeService = null;
     private static final List<Object[]> overlaySavedConnFields = new ArrayList<>();
+    private static volatile float overlayLastDownX = 0f;
+    private static volatile float overlayLastDownY = 0f;
+    private static volatile long overlayLastDownAt = 0L;
+    private static volatile float overlayBackspaceX = -1f;
+    private static volatile float overlayBackspaceY = -1f;
+    private static volatile long overlayBackspaceAt = 0L;
+    private static volatile String overlayBackspaceSnapshot = null;
+    private static volatile EditText overlayBackspaceField = null;
+    private static volatile boolean overlayBackspaceDragged = false;
+    private static volatile String overlayClearedBackup = null;
+    private static volatile EditText overlayClearedField = null;
 
     private static final class PhraseCodeState {
         EditText phraseEdit;
         EditText codeEdit;
         String code = "";
         String originalCode = "";
+        long phraseId = 0L;
+        boolean initialLookupStarted = false;
     }
+
+    private static final class PhraseRow {
+        final long id;
+        final String words;
+        PhraseRow(long id, String words) {
+            this.id = id;
+            this.words = words == null ? "" : words;
+        }
+    }
+
+    private static final Pattern PHRASE_WORDS_UNIQUE =
+            Pattern.compile("(?is)(\\bwords\\s+[^,)]*?)\\bUNIQUE\\b");
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -140,7 +192,6 @@ public final class Hook extends XposedModule {
             Class<?> o73 = Class.forName("o73", false, cl);
             Class<?> gk3 = Class.forName("gk3", false, cl);
             Class<?> df3 = Class.forName("df3", false, cl);
-            Class<?> cg2 = Class.forName("cg2", false, cl);
 
             Method update1 = findMethod(in0, "e", 4);
             hook(update1).setId("xiaoai-inputcode-in0-e").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
@@ -198,100 +249,59 @@ public final class Hook extends XposedModule {
             }
 
             try {
-                Method commitJob = findMethod(df3, "j", 4, true);
-                hook(commitJob).setId("xiaoai-inputcode-df3-j").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Method selectCandidate = findMethod(df3, "i", 4, true);
+                hook(selectCandidate).setId("xiaoai-inputcode-df3-i").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                     try {
                         Object svc = chain.getArg(0);
                         Object idxArg = chain.getArg(1);
-                        int idx = idxArg instanceof Integer ? (Integer) idxArg : -1;
-                        List<?> in0List = getShownList(svc);
-                        List<?> cb2List = null;
-                        Object candidateManager = getFieldValue(svc, "candidateManager");
-                        if (candidateManager != null) {
-                            Object v = getStateValue(getFieldValue(candidateManager, "i"));
-                            if (v instanceof List) cb2List = (List<?>) v;
-                        }
-                        log(Log.INFO, TAG, "df3j idx=" + idx
-                                + " pending=" + safeCandidateText(PENDING_FIX_CAND)
-                                + " in0@=" + safeCandidateText(atIndex(in0List, idx))
-                                + " cb2@=" + safeCandidateText(atIndex(cb2List, idx))
-                                + " in0=" + listHead(in0List, 4)
-                                + " cb2=" + listHead(cb2List, 4));
-                    } catch (Throwable t) {
-                        log(Log.ERROR, TAG, "df3j log failed", t);
-                    }
-                    return chain.proceed();
-                });
-            } catch (Throwable t) {
-                log(Log.ERROR, TAG, "hook df3.j failed", t);
-            }
-
-            try {
-                Method commitText = findMethod(cg2, "d", 1);
-                hook(commitText).setId("xiaoai-inputcode-cg2-d").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
-                    Object self = chain.getThisObject();
-                    Object arg = chain.getArg(0);
-                    String incoming = arg instanceof String ? (String) arg : String.valueOf(arg);
-                    try {
-                        synchronized (PENDING_LOCK) {
-                            long now = SystemClock.elapsedRealtime();
-                            if (PENDING_FIX_TEXT != null && now - PENDING_FIX_AT < 800L) {
-                                String expected = PENDING_FIX_TEXT;
-                                PENDING_FIX_TEXT = null;
-                                PENDING_FIX_CAND = null;
-                                PENDING_FIX_AT = 0L;
-                                if (!expected.equals(incoming)) {
-                                    log(Log.INFO, TAG, "commit fix " + safeLogText(incoming) + " -> " + safeLogText(expected));
-                                    return chain.proceedWith(self, new Object[]{expected});
-                                }
-                                log(Log.INFO, TAG, "commit ok " + safeLogText(incoming));
-                                return chain.proceed();
+                        if (svc != null && idxArg instanceof Integer) {
+                            int idx = (Integer) idxArg;
+                            List<?> shown = getShownList(svc);
+                            Object cand = atIndex(shown, idx);
+                            if (isOurCandidate(cand)) {
+                                commitPhrase(svc, candidateText(cand));
+                                return immediateUnitResult(svc);
                             }
                         }
                     } catch (Throwable t) {
-                        log(Log.ERROR, TAG, "commit fix failed", t);
+                        log(Log.ERROR, TAG, "df3i hook failed", t);
                     }
                     return chain.proceed();
                 });
             } catch (Throwable t) {
-                log(Log.ERROR, TAG, "hook cg2.d failed", t);
+                log(Log.ERROR, TAG, "hook df3.i failed", t);
             }
 
             try {
-                Method candidateTextOf = findMethod(cb2, "m", 1);
-                hook(candidateTextOf).setId("xiaoai-inputcode-cb2-m").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Method candidateEngineSelect = findMethod(cb2, "k", 3);
+                hook(candidateEngineSelect).setId("xiaoai-inputcode-cb2-k").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                     try {
-                        Object arg = chain.getArg(0);
-                        if (arg instanceof Integer) {
-                            Object self = chain.getThisObject();
-                            int index = (Integer) arg;
-                            Object in0Obj = getFieldValue(self, "a");
-                            Object cb2List = index >= 0 ? getStateValue(getFieldValue(self, "i")) : null;
-                            boolean oursInCb2 = cb2List instanceof List
-                                    && index < ((List<?>) cb2List).size()
-                                    && isOurCandidate(((List<?>) cb2List).get(index));
-                            // 原生提交从这里取候选文本。如果它自己那份列表和展示列表不同步，
-                            // 就会把相邻候选上屏。这里以展示列表为准取词。
-                            List<?> shown = in0Obj == null ? null
-                                    : (getStateValue(getFieldValue(in0Obj, "a")) instanceof List
-                                            ? (List<?>) getStateValue(getFieldValue(in0Obj, "a")) : null);
-                            Object cb2Cand = cb2List instanceof List && index >= 0 && index < ((List<?>) cb2List).size()
-                                    ? ((List<?>) cb2List).get(index) : null;
-                            Object shownCand = shown != null && index >= 0 && index < shown.size() ? shown.get(index) : null;
-                            log(Log.INFO, TAG, "cb2.m idx=" + index
-                                    + " cb2=" + safeCandidateText(cb2Cand) + (isOurCandidate(cb2Cand) ? "[OUR]" : "")
-                                    + " shown=" + safeCandidateText(shownCand) + (isOurCandidate(shownCand) ? "[OUR]" : "")
-                                    + " cb2N=" + (cb2List instanceof List ? ((List<?>) cb2List).size() : -1)
-                                    + " shownN=" + (shown != null ? shown.size() : -1));
-                            // 点击下标已经在 hookClick 里换算成原生列表下标，这里不再二次替换文本
+                        Object self = chain.getThisObject();
+                        Object engine = chain.getArg(0);
+                        Object rawIdx = chain.getArg(1);
+                        Object cont = chain.getArg(2);
+                        int index = rawIdx instanceof Integer ? (Integer) rawIdx : -1;
+                        Object in0Obj = getFieldValue(self, "a");
+                        Object shownObj = in0Obj == null ? null : getStateValue(getFieldValue(in0Obj, "a"));
+                        List<?> shown = shownObj instanceof List ? (List<?>) shownObj : null;
+                        if (shown != null && index >= 0 && index < shown.size() && !isOurCandidate(shown.get(index))) {
+                            int shift = 0;
+                            int limit = Math.min(index, shown.size());
+                            for (int j = 0; j < limit; j++) {
+                                if (isOurCandidate(shown.get(j))) shift++;
+                            }
+                            if (shift > 0 && index >= shift) {
+                                int nativeIdx = index - shift;
+                                return chain.proceedWith(self, new Object[]{engine, nativeIdx, cont});
+                            }
                         }
                     } catch (Throwable t) {
-                        log(Log.ERROR, TAG, "candidate text handle failed", t);
+                        log(Log.ERROR, TAG, "cb2.k handle failed", t);
                     }
                     return chain.proceed();
                 });
             } catch (Throwable t) {
-                log(Log.ERROR, TAG, "hook cb2.m failed", t);
+                log(Log.ERROR, TAG, "hook cb2.k failed", t);
             }
 
             hookClick(m73, "a", "c", "xiaoai-inputcode-m73");
@@ -396,22 +406,48 @@ public final class Hook extends XposedModule {
                     String uriText = String.valueOf(uriArg);
                     if (uriArg instanceof Uri && uriText.contains("xiaoai_codes")) {
                         String lines = "";
+                        String codeIds = "";
                         try {
                             Context app = currentApplication();
                             if (app != null) {
-                                lines = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE)
-                                        .getString(PHRASE_KEY_LINES, "");
+                                reconcilePhraseCodes(app);
+                                SharedPreferences sp = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
+                                lines = sp.getString(PHRASE_KEY_LINES, "");
+                                codeIds = sp.getString(PHRASE_KEY_IDS, "");
                             }
                         } catch (Throwable t) {
                             Log.e(TAG, "read phrase bridge failed", t);
                         }
-                        MatrixCursor cursor = new MatrixCursor(new String[]{"lines"});
-                        cursor.addRow(new Object[]{lines});
+                        MatrixCursor cursor = new MatrixCursor(new String[]{"lines", "code_ids"});
+                        cursor.addRow(new Object[]{lines, codeIds});
                         return cursor;
                     }
                     return chain.proceed();
                 });
-
+        hook(findMethod(provider, "insert", 2)).setId("xiaoai-phrase-bridge-insert")
+                .setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    try {
+                        // 系统常用语表原本对 words 加了 UNIQUE 约束；先迁移成允许同内容多行，
+                    // 否则系统新建相同内容时 INSERT OR REPLACE 会把已有条目替换掉。
+                        ensureDuplicatePhraseSupport();
+                    } catch (Throwable t) {
+                        Log.e(TAG, "ensure duplicate phrase support failed", t);
+                    }
+                    Object result = chain.proceed();
+                    try {
+                        if (result instanceof Uri) {
+                            String last = ((Uri) result).getLastPathSegment();
+                            long id = last == null ? 0L : Long.parseLong(last);
+                            Object cvArg = chain.getArg(1);
+                            if (id > 0 && cvArg instanceof ContentValues) {
+                                bindPendingCodeToId(((ContentValues) cvArg).getAsString("words"), id);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        Log.e(TAG, "bind pending phrase code failed", t);
+                    }
+                    return result;
+                });
         hook(findMethod(provider, "call", 3)).setId("xiaoai-phrase-bridge-call")
                 .setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                     String method = String.valueOf(chain.getArg(0));
@@ -422,6 +458,9 @@ public final class Hook extends XposedModule {
                     }
                     if ("xiaoai_list".equals(method)) {
                         return handleXiaoAiList();
+                    }
+                    if ("xiaoai_debug_rows".equals(method)) {
+                        return handleDebugRows();
                     }
                     if ("xiaoai_upsert_phrase".equals(method)) {
                         return handleXiaoAiUpsert(extras);
@@ -450,16 +489,29 @@ public final class Hook extends XposedModule {
                     return chain.proceed();
                 });
 
-        // 在系统常用语里修改/删除时，同步维护输入码映射
+        // 在系统常用语里修改/删除时，按行 id 同步维护输入码映射（同内容的不同行互不影响）
         hook(findMethod(provider, "update", 4)).setId("xiaoai-phrase-sync-update")
                 .setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
-                    java.util.List<String> oldWords = new ArrayList<>();
+                    List<PhraseRow> oldRows = new ArrayList<>();
                     try {
-                        oldWords = queryDbWordsForSelection(chain.getArg(0), chain.getArg(2), chain.getArg(3));
+                        oldRows = queryDbRowsForSelection(chain.getArg(0), chain.getArg(2), chain.getArg(3));
                     } catch (Throwable ignored) {
+                    }
+                    if (isSyncAdapterUri(chain.getArg(0)) && isSyncSoftDelete(chain.getArg(1))) {
+                        try {
+                            Context app = currentApplication();
+                            if (app != null && shouldProtectDuplicateFromSync(app, oldRows)) {
+                                int protectedCount = localizeDuplicateRows(app, oldRows);
+                                Log.i(TAG, "protect duplicate phrase from sync update rows=" + protectedCount);
+                                return protectedCount > 0 ? protectedCount : 1;
+                            }
+                        } catch (Throwable t) {
+                            Log.e(TAG, "protect duplicate update failed", t);
+                        }
                     }
                     Object result = chain.proceed();
                     try {
+                        int changed = result instanceof Integer ? (Integer) result : 0;
                         Object cvArg = chain.getArg(1);
                         int newStatus = -1;
                         String newWords = null;
@@ -468,7 +520,7 @@ public final class Hook extends XposedModule {
                             if (cv.containsKey("status")) newStatus = cv.getAsInteger("status");
                             newWords = cv.getAsString("words");
                         }
-                        adjustCodesForRows(oldWords, newWords, newStatus == 1);
+                        if (changed > 0) adjustCodesForRowsByIds(oldRows, newWords, newStatus == 1);
                     } catch (Throwable t) {
                         Log.e(TAG, "sync code update failed", t);
                     }
@@ -476,14 +528,27 @@ public final class Hook extends XposedModule {
                 });
         hook(findMethod(provider, "delete", 3)).setId("xiaoai-phrase-sync-delete")
                 .setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
-                    java.util.List<String> oldWords = new ArrayList<>();
+                    List<PhraseRow> oldRows = new ArrayList<>();
                     try {
-                        oldWords = queryDbWordsForSelection(chain.getArg(0), chain.getArg(1), chain.getArg(2));
+                        oldRows = queryDbRowsForSelection(chain.getArg(0), chain.getArg(1), chain.getArg(2));
                     } catch (Throwable ignored) {
+                    }
+                    if (isSyncAdapterUri(chain.getArg(0))) {
+                        try {
+                            Context app = currentApplication();
+                            if (app != null && shouldProtectDuplicateFromSync(app, oldRows)) {
+                                int protectedCount = localizeDuplicateRows(app, oldRows);
+                                Log.i(TAG, "protect duplicate phrase from sync delete rows=" + protectedCount);
+                                return protectedCount > 0 ? protectedCount : 1;
+                            }
+                        } catch (Throwable t) {
+                            Log.e(TAG, "protect duplicate delete failed", t);
+                        }
                     }
                     Object result = chain.proceed();
                     try {
-                        adjustCodesForRows(oldWords, null, true);
+                        int changed = result instanceof Integer ? (Integer) result : 0;
+                        if (changed > 0) adjustCodesForRowsByIds(oldRows, null, true);
                     } catch (Throwable t) {
                         Log.e(TAG, "sync code delete failed", t);
                     }
@@ -491,41 +556,97 @@ public final class Hook extends XposedModule {
                 });
     }
 
-    private static Bundle handleXiaoAiSync(Bundle extras) {
-        String lines = extras.getString("lines", "");
-        boolean ok = false;
-        Context app = null;
+    private static boolean isSyncAdapterUri(Object uriArg) {
+        return uriArg != null && String.valueOf(uriArg).contains("caller_is_syncadapter=true");
+    }
+
+    private static boolean isSyncSoftDelete(Object cvArg) {
+        if (!(cvArg instanceof ContentValues)) return false;
+        ContentValues cv = (ContentValues) cvArg;
+        if (!cv.containsKey("status")) return false;
+        Integer status = cv.getAsInteger("status");
+        return status != null && status.intValue() == 1;
+    }
+
+    // 云同步会把相同 words 的条目当成重复项删除或置 status=1；
+    // 对本地仍有效且存在同内容兄弟行的行，改为本地保留（status=0、清空 sync_id），避免被误删。
+    private static boolean shouldProtectDuplicateFromSync(Context app, List<PhraseRow> rows) {
+        if (app == null || rows == null || rows.isEmpty()) return false;
+        SQLiteDatabase db = openPhraseDb(app);
+        if (db == null) return false;
+        Cursor c = null;
+        Cursor d = null;
         try {
-            app = currentApplication();
-            if (app != null) {
-                SharedPreferences sp = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
-                String existing = sp.getString(PHRASE_KEY_LINES, "");
-                String merged = existing;
-                for (Map.Entry<String, String> e : parseLines(lines).entrySet()) {
-                    merged = upsertLine(merged, e.getKey(), e.getValue());
-                }
-                sp.edit().putString(PHRASE_KEY_LINES, merged).commit();
-                SQLiteDatabase db = openPhraseDb(app);
-                if (db != null) {
-                    try {
-                        for (Map.Entry<String, String> e : parseLines(lines).entrySet()) {
-                            upsertDbPhrase(db, e.getValue());
-                        }
-                        ok = true;
-                    } finally {
-                        db.close();
-                    }
-                }
-                lastLoadAt = 0L;
-                try {
-                    app.getContentResolver().notifyChange(Uri.parse("content://miui.phrase/phrase"), null);
-                } catch (Throwable ignored) {
-                }
+            for (PhraseRow row : rows) {
+                if (row == null || row.id <= 0) return false;
+                c = db.rawQuery("SELECT status FROM phrase WHERE _id = ?", new String[]{String.valueOf(row.id)});
+                if (c == null || !c.moveToFirst()) return false;
+                if (c.getInt(0) == 1) return false;
+                c.close();
+                c = null;
+                d = db.rawQuery("SELECT COUNT(*) FROM phrase WHERE words = ? AND status != 1 AND _id != ?",
+                        new String[]{row.words, String.valueOf(row.id)});
+                if (d == null || !d.moveToFirst() || d.getInt(0) <= 0) return false;
+                d.close();
+                d = null;
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "check duplicate sync row failed", t);
+            return false;
+        } finally {
+            if (c != null) c.close();
+            if (d != null) d.close();
+            db.close();
+        }
+    }
+
+    private static int localizeDuplicateRows(Context app, List<PhraseRow> rows) {
+        if (app == null || rows == null || rows.isEmpty()) return 0;
+        SQLiteDatabase db = openPhraseDb(app);
+        if (db == null) return 0;
+        int changed = 0;
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put("status", 0);
+            cv.put("sync_id", "");
+            cv.put("e_tag", 0);
+            for (PhraseRow row : rows) {
+                if (row == null || row.id <= 0) continue;
+                changed += db.update("phrase", cv, "_id = ?", new String[]{String.valueOf(row.id)});
             }
         } catch (Throwable t) {
-            Log.e(TAG, "xiaoai sync failed", t);
+            Log.e(TAG, "localize duplicate row failed", t);
+        } finally {
+            db.close();
         }
-        Log.i(TAG, "module sync saved ok=" + ok + " len=" + lines.length());
+        if (changed > 0) {
+            try {
+                app.getContentResolver().notifyChange(Uri.parse("content://miui.phrase/phrase"), null);
+            } catch (Throwable ignored) {
+            }
+            lastLoadAt = 0L;
+        }
+        return changed;
+    }
+
+    private static Bundle handleXiaoAiSync(Bundle extras) {
+        // 旧版同步接口已停用：不再把模块里的旧内容回写系统常用语或合并进输入码表，
+        // 只按当前系统常用语表清理遗留映射，避免已删除的常用语被重新恢复。
+        boolean ok = false;
+        String lines = "";
+        try {
+            Context app = currentApplication();
+            if (app != null) {
+                reconcilePhraseCodes(app);
+                SharedPreferences sp = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
+                lines = sp.getString(PHRASE_KEY_LINES, "");
+                ok = true;
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "legacy xiaoai sync failed", t);
+        }
+        Log.i(TAG, "legacy module sync ignored ok=" + ok);
         Bundle res = new Bundle();
         res.putBoolean("ok", ok);
         res.putString("lines", lines);
@@ -535,6 +656,7 @@ public final class Hook extends XposedModule {
     private static Bundle handleXiaoAiList() {
         Bundle res = new Bundle();
         ArrayList<String> words = new ArrayList<>();
+        ArrayList<String> codes = new ArrayList<>();
         long[] ids = new long[0];
         Context app = null;
         SQLiteDatabase db = null;
@@ -542,19 +664,29 @@ public final class Hook extends XposedModule {
         try {
             app = currentApplication();
             if (app != null) {
+                reconcilePhraseCodes(app);
                 db = openPhraseDb(app);
                 if (db != null) {
-                    c = db.rawQuery("SELECT _id, words FROM phrase WHERE status != 1 ORDER BY _id ASC", null);
-                    ArrayList<Long> idList = new ArrayList<>();
+                    ensurePhraseTableAllowsDuplicates(db);
+                    c = db.rawQuery("SELECT _id, words FROM phrase WHERE status != 1 ORDER BY _id DESC", null);
+                    LinkedHashMap<Long, String> rows = new LinkedHashMap<>();
                     while (c.moveToNext()) {
                         long id = c.getLong(0);
                         String w = c.getString(1);
                         if (w == null || w.length() == 0) continue;
-                        idList.add(id);
-                        words.add(w);
+                        rows.put(id, w);
                     }
-                    ids = new long[idList.size()];
-                    for (int i = 0; i < idList.size(); i++) ids[i] = idList.get(i);
+                    ids = new long[rows.size()];
+                    int i = 0;
+                    for (Map.Entry<Long, String> entry : rows.entrySet()) {
+                        long id = entry.getKey();
+                        String w = entry.getValue();
+                        ids[i] = id;
+                        words.add(w);
+                        String code = resolveCodeForPhrase(id, w);
+                        codes.add(code == null ? "" : code);
+                        i++;
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -564,8 +696,39 @@ public final class Hook extends XposedModule {
             if (db != null) db.close();
         }
         res.putStringArrayList("words", words);
+        res.putStringArrayList("codes", codes);
         res.putLongArray("ids", ids);
         res.putBoolean("ok", true);
+        return res;
+    }
+
+    private static Bundle handleDebugRows() {
+        Bundle res = new Bundle();
+        StringBuilder sb = new StringBuilder();
+        SQLiteDatabase db = null;
+        Cursor c = null;
+        try {
+            Context app = currentApplication();
+            db = app == null ? null : openPhraseDb(app);
+            if (db == null) {
+                res.putString("info", "db null app=" + app);
+                return res;
+            }
+            c = db.rawQuery("SELECT sql FROM sqlite_master WHERE type='table' AND name='phrase'", null);
+            if (c.moveToFirst()) sb.append("SQL=").append(c.getString(0)).append("\n");
+            c.close();
+            c = db.rawQuery("SELECT _id,status,length(words),substr(words,1,24) FROM phrase ORDER BY _id DESC", null);
+            while (c.moveToNext()) {
+                sb.append(c.getLong(0)).append('|').append(c.getInt(1)).append('|')
+                        .append(c.getInt(2)).append('|').append(c.getString(3)).append("\n");
+            }
+        } catch (Throwable t) {
+            sb.append("ERR=").append(t);
+        } finally {
+            if (c != null) c.close();
+            if (db != null) db.close();
+        }
+        res.putString("info", sb.toString());
         return res;
     }
 
@@ -574,7 +737,14 @@ public final class Hook extends XposedModule {
         boolean ok = false;
         long newId = extras.getLong("id", 0L);
         String words = extras.getString("words", "");
-        String code = normalizeCode(extras.getString("code", ""));
+        String rawCode = extras.getString("code", "");
+        if (!isValidInputCode(rawCode)) {
+            res.putBoolean("ok", false);
+            res.putString("error", "invalid_code");
+            res.putString("message", "输入码仅支持字母、数字、- 和 _");
+            return res;
+        }
+        String code = normalizeCode(rawCode);
         String oldWords = extras.getString("old_words", "");
         String oldCode = normalizeCode(extras.getString("old_code", ""));
         Context app = null;
@@ -583,42 +753,81 @@ public final class Hook extends XposedModule {
             app = currentApplication();
             if (app != null && words != null && words.trim().length() > 0) {
                 words = words.trim();
+                String baseOldWords = oldWords == null ? "" : oldWords.trim();
                 db = openPhraseDb(app);
                 if (db != null) {
+                    ensurePhraseTableAllowsDuplicates(db);
                     if (newId > 0) {
+                        String existingWords = queryWordsById(db, newId);
+                        if (existingWords != null && existingWords.length() > 0) {
+                            baseOldWords = existingWords;
+                        }
+                        if (code.length() > 0 && isCodeTaken(code, newId, baseOldWords)) {
+                            res.putBoolean("ok", false);
+                            res.putString("error", "code_taken");
+                            res.putString("message", "输入码已被占用");
+                            Log.i(TAG, "xiaoai upsert code taken code=" + code + " id=" + newId);
+                            return res;
+                        }
                         ContentValues cv = new ContentValues();
                         cv.put("words", words);
                         cv.put("status", 0);
                         db.update("phrase", cv, "_id = ?", new String[]{String.valueOf(newId)});
                     } else {
+                        if (code.length() > 0 && isCodeTaken(code, 0L, "")) {
+                            res.putBoolean("ok", false);
+                            res.putString("error", "code_taken");
+                            res.putString("message", "输入码已被占用");
+                            Log.i(TAG, "xiaoai upsert new code taken code=" + code);
+                            return res;
+                        }
                         ContentValues cv = new ContentValues();
                         cv.put("words", words);
                         cv.put("status", 0);
-                        long inserted = db.insertWithOnConflict("phrase", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
-                        if (inserted > 0) {
-                            newId = inserted;
-                        } else {
-                            Cursor c = db.rawQuery("SELECT _id FROM phrase WHERE words = ? LIMIT 1", new String[]{words});
-                            if (c != null) {
-                                if (c.moveToFirst()) newId = c.getLong(0);
-                                c.close();
-                            }
+                        long inserted;
+                        try {
+                            inserted = db.insertOrThrow("phrase", null, cv);
+                        } catch (Throwable insertError) {
+                            Log.e(TAG, "xiaoai upsert insert failed", insertError);
+                            res.putBoolean("ok", false);
+                            res.putString("error", "insert_failed");
+                            res.putString("message", "写入常用语失败，请重试");
+                            return res;
                         }
+                        if (inserted <= 0) {
+                            res.putBoolean("ok", false);
+                            res.putString("error", "insert_failed");
+                            res.putString("message", "写入常用语失败，请重试");
+                            return res;
+                        }
+                        newId = inserted;
                     }
                     SharedPreferences sp = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
                     String lines = sp.getString(PHRASE_KEY_LINES, "");
+                    LinkedHashMap<String, Long> codeIds = readCodeIds(sp);
                     if (oldCode.length() > 0 && !oldCode.equals(code)) {
-                        lines = removeLine(lines, oldCode);
+                        lines = removeCodeForRow(lines, codeIds, oldCode, newId, baseOldWords);
                     }
-                    if (oldWords.length() > 0 && !oldWords.equals(words)) {
-                        lines = replacePhraseValue(lines, oldWords, words);
+                    if (baseOldWords.length() > 0 && !baseOldWords.equals(words)) {
+                        lines = replacePhraseValueForRow(lines, codeIds, baseOldWords, words, newId);
                     }
                     if (code.length() > 0) {
-                        lines = upsertLine(lines, code, words);
-                    } else if (oldCode.length() > 0 && oldWords.equals(words)) {
-                        lines = removeLine(lines, oldCode);
+                        lines = setPhraseCodeForRow(lines, code, words, newId, codeIds);
+                    } else if (oldCode.length() > 0 && baseOldWords.equals(words)) {
+                        lines = removeCodeForRow(lines, codeIds, oldCode, newId, baseOldWords);
                     }
                     sp.edit().putString(PHRASE_KEY_LINES, lines).commit();
+                    Map<String, String> currentCodes = parseLines(lines);
+                    java.util.Iterator<Map.Entry<String, Long>> idIt = codeIds.entrySet().iterator();
+                    while (idIt.hasNext()) {
+                        if (!currentCodes.containsKey(idIt.next().getKey())) idIt.remove();
+                    }
+                    if (code.length() > 0 && newId > 0) {
+                        codeIds.put(code, newId);
+                    } else if (code.length() > 0) {
+                        codeIds.remove(code);
+                    }
+                    writeCodeIds(sp, codeIds);
                     ok = true;
                     lastLoadAt = 0L;
                     try {
@@ -633,6 +842,8 @@ public final class Hook extends XposedModule {
             if (db != null) db.close();
         }
         res.putBoolean("ok", ok);
+        res.putString("error", ok ? "" : "save_failed");
+        res.putString("message", ok ? "已保存" : "保存失败，请重试");
         res.putLong("id", newId);
         Log.i(TAG, "xiaoai upsert ok=" + ok + " id=" + newId + " code=" + code);
         return res;
@@ -654,9 +865,20 @@ public final class Hook extends XposedModule {
                     if (id > 0) db.delete("phrase", "_id = ?", new String[]{String.valueOf(id)});
                     SharedPreferences sp = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
                     String lines = sp.getString(PHRASE_KEY_LINES, "");
-                    if (code.length() > 0) lines = removeLine(lines, code);
-                    if (words.length() > 0) lines = removePhraseValue(lines, words);
+                    LinkedHashMap<String, Long> ids = readCodeIds(sp);
+                    if (code.length() > 0) {
+                        lines = removeCodeForRow(lines, ids, code, id, words);
+                    }
+                    if (id > 0) {
+                        lines = removeCodesForRowId(lines, ids, id);
+                    }
                     sp.edit().putString(PHRASE_KEY_LINES, lines).commit();
+                    Map<String, String> currentCodes = parseLines(lines);
+                    java.util.Iterator<Map.Entry<String, Long>> idIt = ids.entrySet().iterator();
+                    while (idIt.hasNext()) {
+                        if (!currentCodes.containsKey(idIt.next().getKey())) idIt.remove();
+                    }
+                    writeCodeIds(sp, ids);
                     ok = true;
                     lastLoadAt = 0L;
                     try {
@@ -687,6 +909,107 @@ public final class Hook extends XposedModule {
         return null;
     }
 
+    private static void ensureDuplicatePhraseSupport() {
+        try {
+            Context app = currentApplication();
+            if (app == null) return;
+            SQLiteDatabase db = openPhraseDb(app);
+            if (db == null) return;
+            try {
+                ensurePhraseTableAllowsDuplicates(db);
+            } finally {
+                db.close();
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "ensure duplicate phrase support failed", t);
+        }
+    }
+
+    private static synchronized void ensurePhraseTableAllowsDuplicates(SQLiteDatabase db) {
+        if (db == null) return;
+        Cursor c = null;
+        try {
+            c = db.rawQuery("SELECT sql FROM sqlite_master WHERE type='table' AND name='phrase'", null);
+            if (!c.moveToFirst()) return;
+            String sql = c.getString(0);
+            c.close();
+            c = null;
+            if (sql == null) return;
+            Matcher m = PHRASE_WORDS_UNIQUE.matcher(sql);
+            if (!m.find()) {
+                return;
+            }
+            String newSql = PHRASE_WORDS_UNIQUE.matcher(sql).replaceFirst("$1");
+            int open = newSql.indexOf('(');
+            if (open < 0) return;
+            String createNew = "CREATE TABLE phrase__xiaoai_dup " + newSql.substring(open);
+            ArrayList<String> cols = new ArrayList<>();
+            c = db.rawQuery("PRAGMA table_info(phrase)", null);
+            int nameIdx = c.getColumnIndex("name");
+            while (c.moveToNext()) {
+                String name = c.getString(nameIdx);
+                if (name != null && name.length() > 0) {
+                    cols.add("\"" + name.replace("\"", "\"\"") + "\"");
+                }
+            }
+            c.close();
+            c = null;
+            if (cols.isEmpty()) return;
+            StringBuilder colList = new StringBuilder();
+            for (String col : cols) {
+                if (colList.length() > 0) colList.append(", ");
+                colList.append(col);
+            }
+            Cursor busy = db.rawQuery("PRAGMA busy_timeout=3000", null);
+            if (busy != null) busy.close();
+            db.beginTransaction();
+            try {
+                db.execSQL("DROP TABLE IF EXISTS phrase__xiaoai_dup");
+                db.execSQL(createNew);
+                db.execSQL("INSERT INTO phrase__xiaoai_dup (" + colList + ") SELECT " + colList + " FROM phrase");
+                db.execSQL("DROP TABLE phrase");
+                db.execSQL("ALTER TABLE phrase__xiaoai_dup RENAME TO phrase");
+                db.setTransactionSuccessful();
+                Log.i(TAG, "migrated phrase table to allow duplicate words");
+            } finally {
+                db.endTransaction();
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "migrate phrase table failed", t);
+        } finally {
+            if (c != null) c.close();
+        }
+    }
+
+    private static String queryWordsById(SQLiteDatabase db, long id) {
+        if (db == null || id <= 0) return "";
+        Cursor c = null;
+        try {
+            c = db.rawQuery("SELECT words FROM phrase WHERE _id = ? LIMIT 1", new String[]{String.valueOf(id)});
+            if (c != null && c.moveToFirst()) {
+                String w = c.getString(0);
+                return w == null ? "" : w;
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "query words by id failed", t);
+        } finally {
+            if (c != null) c.close();
+        }
+        return "";
+    }
+
+    private static String queryDbWordsById(Context ctx, long id) {
+        if (ctx == null || id <= 0) return "";
+        SQLiteDatabase db = openPhraseDb(ctx);
+        if (db == null) return "";
+        try {
+            return queryWordsById(db, id);
+        } finally {
+            db.close();
+        }
+    }
+
+
     private static void upsertDbPhrase(SQLiteDatabase db, String words) {
         if (db == null || words == null || words.trim().length() == 0) return;
         String w = words.trim();
@@ -711,9 +1034,9 @@ public final class Hook extends XposedModule {
         db.insertWithOnConflict("phrase", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
     }
 
-    private static java.util.List<String> queryDbWordsForSelection(Object uriArg, Object selectionArg,
-                                                                  Object argsArg) {
-        java.util.List<String> out = new ArrayList<>();
+    private static List<PhraseRow> queryDbRowsForSelection(Object uriArg, Object selectionArg,
+                                                         Object argsArg) {
+        List<PhraseRow> out = new ArrayList<>();
         String uriText = String.valueOf(uriArg);
         if (!uriText.contains("content://miui.phrase/phrase")) return out;
         Context app;
@@ -729,13 +1052,14 @@ public final class Hook extends XposedModule {
         try {
             String sel = selectionArg == null ? null : String.valueOf(selectionArg);
             String[] args = argsArg instanceof String[] ? (String[]) argsArg : null;
-            c = db.query("phrase", new String[]{"words"}, sel, args, null, null, null);
+            c = db.query("phrase", new String[]{"_id", "words"}, sel, args, null, null, "_id ASC");
             while (c.moveToNext()) {
-                String w = c.getString(0);
-                if (w != null && w.length() > 0) out.add(w);
+                long id = c.getLong(0);
+                String w = c.getString(1);
+                if (id > 0 && w != null && w.length() > 0) out.add(new PhraseRow(id, w));
             }
         } catch (Throwable t) {
-            Log.e(TAG, "query old words failed", t);
+            Log.e(TAG, "query old rows failed", t);
         } finally {
             if (c != null) c.close();
             db.close();
@@ -743,8 +1067,8 @@ public final class Hook extends XposedModule {
         return out;
     }
 
-    private static void adjustCodesForRows(java.util.List<String> oldWords, String newWords, boolean deleted) {
-        if (oldWords == null || oldWords.isEmpty()) return;
+    private static void adjustCodesForRowsByIds(List<PhraseRow> oldRows, String newWords, boolean deleted) {
+        if (oldRows == null || oldRows.isEmpty()) return;
         Context app;
         try {
             app = currentApplication();
@@ -754,57 +1078,164 @@ public final class Hook extends XposedModule {
         if (app == null) return;
         SharedPreferences sp = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
         String lines = sp.getString(PHRASE_KEY_LINES, "");
+        LinkedHashMap<String, Long> ids = readCodeIds(sp);
+        String beforeIds = serializeCodeIds(ids);
         String updated = lines;
-        for (String old : oldWords) {
-            if (old == null || old.length() == 0) continue;
+        for (PhraseRow row : oldRows) {
+            if (row == null || row.id <= 0) continue;
             if (deleted) {
-                updated = removePhraseValue(updated, old);
-            } else if (newWords != null && newWords.length() > 0 && !old.equals(newWords)) {
-                updated = replacePhraseValue(updated, old, newWords);
+                updated = removeCodesForRowId(updated, ids, row.id);
+                try {
+                    if (!hasRemainingPhraseWords(app, row.words)) {
+                        updated = removeUnboundCodesForPhrase(updated, ids, row.words);
+                    }
+                } catch (Throwable ignored) {
+                }
+            } else if (newWords != null && newWords.length() > 0
+                    && !normalizePhrase(newWords).equals(normalizePhrase(row.words))) {
+                updated = replacePhraseValueForRow(updated, ids, row.words, newWords, row.id);
             }
         }
+        boolean idsChanged = !beforeIds.equals(serializeCodeIds(ids));
         if (!updated.equals(lines)) {
             sp.edit().putString(PHRASE_KEY_LINES, updated).commit();
+        }
+        if (idsChanged) {
+            pruneCodeIds(sp, updated);
+            writeCodeIds(sp, ids);
+            lastLoadAt = 0L;
+        }
+        if (!updated.equals(lines)) {
             lastLoadAt = 0L;
         }
     }
 
-    private static String replacePhraseValue(String lines, String oldPhrase, String newPhrase) {
-        if (lines == null || lines.length() == 0 || oldPhrase == null || newPhrase == null) return lines;
-        StringBuilder sb = new StringBuilder();
-        String[] arr = lines.split("\r?\n", -1);
-        boolean first = true;
-        for (String raw : arr) {
-            String out = raw;
-            int eq = raw.indexOf('=');
-            if (!raw.trim().startsWith("#") && eq > 0) {
-                String val = raw.substring(eq + 1).trim();
-                if (oldPhrase.equals(val)) {
-                    out = raw.substring(0, eq) + "=" + newPhrase;
+    private static String replacePhraseValueForRow(String lines, Map<String, Long> ids,
+                                                   String oldPhrase, String newPhrase, long rowId) {
+        String oldNorm = normalizePhrase(oldPhrase);
+        String newNorm = normalizePhrase(newPhrase);
+        if (lines == null || lines.length() == 0 || oldNorm.length() == 0 || newNorm.length() == 0) return lines;
+        Map<String, String> map = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : parseLines(lines).entrySet()) {
+            String value = normalizePhrase(e.getValue());
+            if (oldNorm.equals(value)) {
+                Long bound = ids == null ? null : ids.get(e.getKey());
+                if (rowId > 0 ? (bound != null && bound.longValue() == rowId) : true) {
+                    map.put(e.getKey(), newNorm);
+                    continue;
                 }
             }
-            if (!first) sb.append('\n');
-            first = false;
-            sb.append(out);
+            map.put(e.getKey(), value);
         }
-        return sb.toString();
+        return serializeLines(map);
     }
 
-    private static String removePhraseValue(String lines, String phrase) {
-        if (lines == null || lines.length() == 0 || phrase == null) return lines;
-        StringBuilder sb = new StringBuilder();
-        for (String raw : lines.split("\r?\n", -1)) {
-            int eq = raw.indexOf('=');
-            boolean drop = false;
-            if (!raw.trim().startsWith("#") && eq > 0) {
-                String val = raw.substring(eq + 1).trim();
-                if (phrase.equals(val)) drop = true;
-            }
-            if (drop) continue;
-            if (sb.length() > 0) sb.append('\n');
-            sb.append(raw);
+    private static String removeCodeForRow(String lines, Map<String, Long> ids, String code,
+                                           long rowId, String oldWords) {
+        String key = normalizeCode(code);
+        if (lines == null || lines.length() == 0 || key.length() == 0) return lines;
+        Map<String, String> map = new LinkedHashMap<>(parseLines(lines));
+        if (!map.containsKey(key)) {
+            if (ids != null) ids.remove(key);
+            return lines;
         }
-        return sb.toString();
+        Long bound = ids == null ? null : ids.get(key);
+        boolean own = rowId > 0 && bound != null && bound.longValue() == rowId;
+        if (!own && (bound == null || bound <= 0) && oldWords != null) {
+            String oldNorm = normalizePhrase(oldWords);
+            if (oldNorm.length() > 0 && oldNorm.equals(normalizePhrase(map.get(key)))) own = true;
+        }
+        if (!own) return lines;
+        map.remove(key);
+        if (ids != null) ids.remove(key);
+        return serializeLines(map);
+    }
+
+    private static boolean hasRemainingPhraseWords(Context app, String words) {
+        String w = normalizePhrase(words);
+        if (app == null || w.length() == 0) return false;
+        SQLiteDatabase db = openPhraseDb(app);
+        if (db == null) return false;
+        Cursor c = null;
+        try {
+            c = db.rawQuery("SELECT 1 FROM phrase WHERE words = ? AND status != 1 LIMIT 1", new String[]{w});
+            return c != null && c.moveToFirst();
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (c != null) c.close();
+            db.close();
+        }
+    }
+
+    private static String removeUnboundCodesForPhrase(String lines, Map<String, Long> ids, String words) {
+        String target = normalizePhrase(words);
+        if (lines == null || target.length() == 0) return lines;
+        Map<String, String> map = new LinkedHashMap<>(parseLines(lines));
+        boolean changed = false;
+        java.util.Iterator<Map.Entry<String, String>> it = map.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, String> e = it.next();
+            Long bound = ids == null ? null : ids.get(e.getKey());
+            if ((bound == null || bound <= 0) && target.equals(normalizePhrase(e.getValue()))) {
+                it.remove();
+                if (ids != null) ids.remove(e.getKey());
+                changed = true;
+            }
+        }
+        return changed ? serializeLines(map) : lines;
+    }
+
+    private static String removeCodesForRowId(String lines, Map<String, Long> ids, long rowId) {
+        if (lines == null || rowId <= 0) return lines;
+        Map<String, String> map = new LinkedHashMap<>(parseLines(lines));
+        boolean changed = false;
+        java.util.Iterator<Map.Entry<String, String>> it = map.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, String> e = it.next();
+            Long bound = ids == null ? null : ids.get(e.getKey());
+            if (bound != null && bound.longValue() == rowId) {
+                it.remove();
+                if (ids != null) ids.remove(e.getKey());
+                changed = true;
+            }
+        }
+        if (ids != null) {
+            java.util.Iterator<Map.Entry<String, Long>> idIt = ids.entrySet().iterator();
+            while (idIt.hasNext()) {
+                Long bound = idIt.next().getValue();
+                if (bound != null && bound.longValue() == rowId) {
+                    idIt.remove();
+                    changed = true;
+                }
+            }
+        }
+        return changed ? serializeLines(map) : lines;
+    }
+
+    private static boolean isCodeTaken(String rawCode, long phraseId, String oldPhrase) {
+        String key = normalizeCode(rawCode);
+        if (key.length() == 0) return false;
+        try {
+            Context app = currentApplication();
+            if (app == null) return false;
+            SharedPreferences sp = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
+            Map<String, String> lines = parseLines(sp.getString(PHRASE_KEY_LINES, ""));
+            Map<String, Long> ids = readCodeIds(sp);
+            boolean hasLine = lines.containsKey(key);
+            Long bound = ids.get(key);
+            if (!hasLine && bound == null) return false;
+            if (phraseId > 0 && bound != null && bound.longValue() == phraseId) return false;
+            if (bound != null && bound > 0 && bound.longValue() != phraseId) return true;
+            if (phraseId > 0 && bound == null && hasLine) {
+                String mapped = normalizePhrase(lines.get(key));
+                if (mapped.length() > 0 && mapped.equals(normalizePhrase(oldPhrase))) return false;
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "check code taken failed", t);
+            return false;
+        }
     }
 
     private void hookPhraseEditor(ClassLoader cl) throws Exception {
@@ -825,38 +1256,53 @@ public final class Hook extends XposedModule {
             Object whichArg = chain.getArg(1);
             int which = whichArg instanceof Integer ? (Integer) whichArg : -99;
             PhraseCodeState state = EDITOR_STATES.get(activity);
-            Object result = chain.proceed();
             if (which == -1 && state != null) {
                 try {
                     String phrase = state.phraseEdit != null
                             ? state.phraseEdit.getText().toString().trim() : "";
-                    String code = normalizeCode(state.codeEdit != null
-                            ? state.codeEdit.getText().toString() : state.code);
+                    String rawCode = (state.codeEdit != null
+                            ? state.codeEdit.getText().toString() : state.code).trim();
+                    if (phrase.length() > 0 && activity instanceof Context && !isValidInputCode(rawCode)) {
+                        Toast.makeText((Context) activity, "输入码仅支持字母、数字、- 和 _", Toast.LENGTH_SHORT).show();
+                        return null;
+                    }
+                    String code = normalizeCode(rawCode);
                     if (phrase.length() > 0 && activity instanceof Context) {
                         Context ctx = (Context) activity;
-                        if (state.originalCode.length() > 0 && !state.originalCode.equals(code)) {
-                            callPhraseProvider(ctx, "remove_code", state.originalCode, "");
+                        String oldWords = state.phraseId > 0 ? queryDbWordsById(ctx, state.phraseId) : "";
+                        if (code.length() > 0 && isCodeTaken(code, state.phraseId, oldWords)) {
+                            Toast.makeText(ctx, "输入码已被占用", Toast.LENGTH_SHORT).show();
+                            Log.i(TAG, "phrase editor blocked taken code=" + code + " id=" + state.phraseId);
+                            return null;
                         }
-                        if (code.length() > 0) {
-                            callPhraseProvider(ctx, "upsert_phrase", code, phrase);
-                        }
+                        callPhraseProvider(ctx, "upsert_phrase", code, phrase, state.phraseId,
+                                oldWords, state.originalCode);
                     }
                 } catch (Throwable t) {
                     Log.e(TAG, "save phrase code failed", t);
                 }
             }
-            return result;
+            return chain.proceed();
         });
 
         try {
-            Class<?> listCls = Class.forName("com.miui.phrase.PhraseEditActivity", false, cl);
-            Method listCreate = findMethod(listCls, "onCreate", 1);
-            hook(listCreate).setId("xiaoai-phrase-list-create").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+            Class<?> adapterCls = Class.forName("com.miui.phrase.j", false, cl);
+            Method bind = findMethod(adapterCls, "onBindViewHolder", 2);
+            hook(bind).setId("xiaoai-phrase-list-bind").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                 Object result = chain.proceed();
                 try {
-                    installPhraseListBadges(chain.getThisObject());
+                    Object holder = chain.getArg(0);
+                    Object posArg = chain.getArg(1);
+                    if (holder != null && posArg instanceof Integer) {
+                        Object itemView = getFieldValue(holder, "itemView");
+                        if (itemView instanceof ViewGroup) {
+                            long phraseId = readAdapterEntityId(chain.getThisObject(),
+                                    (Integer) posArg, "f");
+                            decoratePhraseItem((ViewGroup) itemView, ((View) itemView).getContext(), phraseId);
+                        }
+                    }
                 } catch (Throwable t) {
-                    Log.e(TAG, "install phrase list badges failed", t);
+                    Log.e(TAG, "decorate phrase list item failed", t);
                 }
                 return result;
             });
@@ -865,64 +1311,29 @@ public final class Hook extends XposedModule {
         }
     }
 
-    private void installPhraseListBadges(Object activity) {
-        if (!(activity instanceof Context)) {
-            return;
-        }
-        final Context ctx = (Context) activity;
-        int listId = ctx.getResources().getIdentifier("rv_list", "id", "com.miui.phrase");
-        if (listId == 0) {
-            return;
-        }
-        View listView = null;
+    private static long readAdapterEntityId(Object adapter, int position, String listField) {
+        if (adapter == null || position < 0) return 0L;
         try {
-            Method findViewById = activity.getClass().getMethod("findViewById", int.class);
-            Object found = findViewById.invoke(activity, listId);
-            if (found instanceof View) {
-                listView = (View) found;
-            }
+            Field field = findField(adapter.getClass(), listField);
+            if (field == null) return 0L;
+            field.setAccessible(true);
+            Object value = field.get(adapter);
+            if (!(value instanceof List)) return 0L;
+            List<?> list = (List<?>) value;
+            if (position >= list.size()) return 0L;
+            return readEntityLong(list.get(position), "getId", "mId");
         } catch (Throwable ignored) {
+            return 0L;
         }
-        if (!(listView instanceof ViewGroup)) {
-            return;
-        }
-        final ViewGroup list = (ViewGroup) listView;
-        if ("xiaoai_phrase_list_hooked".equals(list.getTag())) {
-            return;
-        }
-        list.setTag("xiaoai_phrase_list_hooked");
-        list.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
-            @Override
-            public boolean onPreDraw() {
-                try {
-                    decoratePhraseList(list, ctx);
-                } catch (Throwable ignored) {
-                }
-                return true;
-            }
-        });
     }
 
-    private static void decoratePhraseList(ViewGroup list, Context ctx) {
-        Map<String, String> codeToPhrase = loadPhrases();
-        Map<String, String> phraseToCode = new HashMap<>();
-        for (Map.Entry<String, String> e : codeToPhrase.entrySet()) {
-            if (e.getValue() != null) {
-                phraseToCode.put(e.getValue(), e.getKey());
-            }
-        }
+    private static void decoratePhraseItem(ViewGroup item, Context ctx, long phraseId) {
         boolean night = (ctx.getResources().getConfiguration().uiMode & 48) == 32;
-        for (int i = 0; i < list.getChildCount(); i++) {
-            View child = list.getChildAt(i);
-            if (!(child instanceof ViewGroup)) {
-                continue;
-            }
-            ViewGroup item = (ViewGroup) child;
-            ViewGroup wrapper = (ViewGroup) item.findViewWithTag("xiaoai_phrase_code_wrapper");
+        ViewGroup wrapper = (ViewGroup) item.findViewWithTag("xiaoai_phrase_code_wrapper");
             if (wrapper == null) {
                 TextView src = findText1(item);
                 if (src == null) {
-                    continue;
+                    return;
                 }
                 int idx = item.indexOfChild(src);
                 LinearLayout.LayoutParams oldLp = src.getLayoutParams() instanceof LinearLayout.LayoutParams
@@ -953,16 +1364,16 @@ public final class Hook extends XposedModule {
             }
             TextView text = findText1(wrapper);
             if (text == null) {
-                continue;
+                return;
             }
-            String words = text.getText() == null ? "" : text.getText().toString();
-            String code = phraseToCode.get(words);
+            String words = normalizePhrase(text.getText() == null ? "" : text.getText().toString());
+            String code = resolveCodeForPhrase(phraseId, words);
             View badge = wrapper.findViewWithTag("xiaoai_phrase_code_badge");
             if (code == null || code.length() == 0) {
                 if (badge != null && badge.getVisibility() != View.GONE) {
                     badge.setVisibility(View.GONE);
                 }
-                continue;
+                return;
             }
             if (badge instanceof ViewGroup) {
                 View first = ((ViewGroup) badge).getChildAt(0);
@@ -976,7 +1387,7 @@ public final class Hook extends XposedModule {
                 if (badge.getVisibility() != View.VISIBLE) {
                     badge.setVisibility(View.VISIBLE);
                 }
-                continue;
+                return;
             }
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -990,6 +1401,8 @@ public final class Hook extends XposedModule {
             TextView codeView = new TextView(ctx);
             codeView.setText(code);
             codeView.setTextSize(12);
+            codeView.setIncludeFontPadding(false);
+            codeView.setGravity(Gravity.CENTER);
             codeView.setTextColor(night ? Color.rgb(150, 190, 255) : Color.rgb(59, 123, 246));
             codeView.setPadding(dp(ctx, 6), dp(ctx, 2), dp(ctx, 6), dp(ctx, 2));
             codeView.setBackground(bg);
@@ -999,7 +1412,10 @@ public final class Hook extends XposedModule {
             TextView label = new TextView(ctx);
             label.setText("输入码");
             label.setTextSize(12);
+            label.setIncludeFontPadding(false);
+            label.setGravity(Gravity.CENTER);
             label.setTextColor(night ? Color.rgb(160, 160, 160) : Color.rgb(130, 130, 130));
+            label.setPadding(0, dp(ctx, 2), 0, dp(ctx, 2));
             LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             labelLp.leftMargin = dp(ctx, 6);
@@ -1009,7 +1425,6 @@ public final class Hook extends XposedModule {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             rowLp.topMargin = dp(ctx, 6);
             wrapper.addView(row, rowLp);
-        }
     }
 
     private static TextView findText1(ViewGroup item) {
@@ -1063,6 +1478,47 @@ public final class Hook extends XposedModule {
         return null;
     }
 
+    private static long readEditorPhraseId(Object activity) {
+        if (activity instanceof Activity) {
+            try {
+                long id = ((Activity) activity).getIntent().getLongExtra("_id", 0L);
+                if (id > 0) return id;
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            Object entity = getFieldValue(activity, "u");
+            if (entity != null) {
+                Method getId = findMethod(entity.getClass(), "getId", 0);
+                getId.setAccessible(true);
+                Object value = getId.invoke(entity);
+                if (value instanceof Number && ((Number) value).longValue() > 0) {
+                    return ((Number) value).longValue();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
+    private static void enforceMaxLength(final EditText edit, final int max) {
+        edit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+            @Override public void afterTextChanged(Editable s) {
+                if (s != null && s.length() > max) {
+                    s.delete(max, s.length());
+                }
+            }
+        });
+        Editable cur = edit.getText();
+        if (cur != null && cur.length() > max) {
+            cur.delete(max, cur.length());
+        }
+    }
+
     private void installPhraseEditor(Object activity) throws Exception {
         if (!(activity instanceof Context)) {
             return;
@@ -1073,6 +1529,27 @@ public final class Hook extends XposedModule {
             return;
         }
         final EditText phraseEdit = (EditText) viewObj;
+        // 系统布局给常用语内容框设置了 maxLength=256：去掉原限制，统一改成 1000 字上限。
+        try {
+            InputFilter[] filters = phraseEdit.getFilters();
+            List<InputFilter> kept = new ArrayList<>();
+            boolean removed = false;
+            if (filters != null) {
+                for (InputFilter f : filters) {
+                    if (f instanceof InputFilter.LengthFilter) {
+                        removed = true;
+                    } else if (f != null) {
+                        kept.add(f);
+                    }
+                }
+            }
+            kept.add(new InputFilter.LengthFilter(1000));
+            phraseEdit.setFilters(kept.toArray(new InputFilter[0]));
+            enforceMaxLength(phraseEdit, 1000);
+            Log.i(TAG, "phrase maxLength set 1000 removedOld=" + removed);
+        } catch (Throwable t) {
+            Log.e(TAG, "set phrase maxLength failed", t);
+        }
         if (!(phraseEdit.getParent() instanceof ViewGroup)) {
             return;
         }
@@ -1084,7 +1561,25 @@ public final class Hook extends XposedModule {
 
         final PhraseCodeState state = new PhraseCodeState();
         state.phraseEdit = phraseEdit;
+        state.phraseId = readEditorPhraseId(activity);
         EDITOR_STATES.put(activity, state);
+
+        // 系统在 super.onCreate 里用原布局的 maxLength=256 先把内容截断了：
+        // 换掉过滤器后按数据库原文补回，编辑长常用语时不再只显示前 256 字。
+        if (state.phraseId > 0) {
+            try {
+                String dbWords = normalizePhrase(queryDbWordsById(ctx, state.phraseId));
+                CharSequence currentCs = phraseEdit.getText();
+                String shown = currentCs == null ? "" : currentCs.toString();
+                if (dbWords.length() > shown.length() && dbWords.startsWith(shown)) {
+                    phraseEdit.setText(dbWords);
+                    phraseEdit.setSelection(dbWords.length());
+                    Log.i(TAG, "phrase editor restored full words len=" + dbWords.length() + " shown=" + shown.length());
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "restore phrase editor words failed", t);
+            }
+        }
 
         ViewGroup.LayoutParams oldLp = phraseEdit.getLayoutParams();
         int marginLeft = 0, marginTop = 0, marginRight = 0, marginBottom = 0;
@@ -1096,14 +1591,14 @@ public final class Hook extends XposedModule {
             marginBottom = mlp.bottomMargin;
         }
 
-        // 常用语输入框：顶部对齐、4~5 行自适应高度，圆角底和聚焦描边沿用系统原版样式。
+        // 常用语输入框：锁定 5 行高度，超出内容在框内滚动，不随内容撑高。
         int padLeft = phraseEdit.getPaddingLeft();
         int padRight = phraseEdit.getPaddingRight();
         phraseEdit.setGravity(Gravity.TOP | Gravity.START);
         phraseEdit.setPadding(padLeft, dp(ctx, 15), padRight, dp(ctx, 15));
-        phraseEdit.setMinLines(4);
+        phraseEdit.setMinLines(5);
         phraseEdit.setMaxLines(5);
-        phraseEdit.setVerticalScrollBarEnabled(true);
+        phraseEdit.setVerticalScrollBarEnabled(false);
 
         LinearLayout column = new LinearLayout(ctx);
         column.setOrientation(LinearLayout.VERTICAL);
@@ -1116,6 +1611,29 @@ public final class Hook extends XposedModule {
         boolean night = (ctx.getResources().getConfiguration().uiMode & 48) == 32;
         int textGray = night ? Color.rgb(160, 160, 160) : Color.rgb(130, 130, 130);
         int dividerColor = night ? Color.rgb(55, 55, 55) : Color.rgb(235, 235, 235);
+
+        final TextView countView = new TextView(ctx);
+        countView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        countView.setTextColor(textGray);
+        countView.setGravity(Gravity.END);
+        final Runnable updateCount = () -> {
+            CharSequence cs = phraseEdit.getText();
+            int len = cs == null ? 0 : cs.length();
+            countView.setText(len + "/1000");
+        };
+        updateCount.run();
+        LinearLayout.LayoutParams countLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        countLp.topMargin = dp(ctx, 2);
+        column.addView(countView, countLp);
+        phraseEdit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+            @Override public void afterTextChanged(Editable s) {
+                updateCount.run();
+            }
+        });
 
         View divider = new View(ctx);
         divider.setBackgroundColor(dividerColor);
@@ -1137,24 +1655,6 @@ public final class Hook extends XposedModule {
         codeEdit.setBackground(null);
         codeEdit.setPadding(0, dp(ctx, 12), 0, dp(ctx, 12));
         codeEdit.setText(state.code);
-        codeEdit.addTextChangedListener(new TextWatcher() {
-            private boolean self;
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {
-            }
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-            }
-            @Override public void afterTextChanged(Editable s) {
-                if (self) return;
-                String raw = s.toString();
-                String norm = raw.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
-                if (!norm.equals(raw)) {
-                    self = true;
-                    codeEdit.setText(norm);
-                    codeEdit.setSelection(norm.length());
-                    self = false;
-                }
-            }
-        });
         LinearLayout.LayoutParams codeLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         row.addView(codeEdit, codeLp);
         column.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1197,32 +1697,294 @@ public final class Hook extends XposedModule {
             }
         }
 
-        if (phraseEdit.getText() != null && phraseEdit.getText().length() > 0) {
-            final String initialPhrase = phraseEdit.getText().toString().trim();
-            new Thread(() -> {
-                String found = lookupCodeForPhrase(initialPhrase);
-                if (found != null && found.length() > 0) {
-                    if (state.phraseEdit != null) {
-                        state.originalCode = found;
-                        if (state.codeEdit != null) {
-                            state.codeEdit.post(() -> {
-                                if (state.codeEdit.getText().length() == 0) {
-                                    state.codeEdit.setText(found);
-                                }
-                            });
-                        }
+        loadInitialPhraseCode(state);
+        phraseEdit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+            @Override public void afterTextChanged(Editable s) {
+                loadInitialPhraseCode(state);
+            }
+        });
+    }
+
+    private static void loadInitialPhraseCode(final PhraseCodeState state) {
+        if (state == null || state.initialLookupStarted || state.phraseEdit == null) return;
+        CharSequence cs = state.phraseEdit.getText();
+        if (cs == null || cs.toString().trim().length() == 0) return;
+        final long phraseId = state.phraseId;
+        if (phraseId <= 0) {
+            // 新建常用语不继承同内容旧条目的短码
+            state.initialLookupStarted = true;
+            return;
+        }
+        state.initialLookupStarted = true;
+        final String initialPhrase = cs.toString().trim();
+        new Thread(() -> {
+            String found = lookupCodeForPhraseId(phraseId);
+            if (found == null) {
+                String legacy = lookupCodeForPhrase(initialPhrase);
+                if (legacy != null && legacy.length() > 0) {
+                    long firstId = firstPhraseIdForText(initialPhrase);
+                    if (firstId == phraseId && bindCodeIdIfUnbound(legacy, phraseId)) {
+                        found = legacy;
                     }
                 }
-            }, "xiaoai-code-lookup").start();
+            }
+            if (found != null && found.length() > 0) {
+                final String result = found;
+                state.originalCode = result;
+                if (state.codeEdit != null) {
+                    state.codeEdit.post(() -> {
+                        if (state.codeEdit.getText().length() == 0) {
+                            state.codeEdit.setText(result);
+                            state.codeEdit.setSelection(result.length());
+                        }
+                    });
+                }
+            }
+        }, "xiaoai-code-lookup").start();
+    }
+
+    private static long firstPhraseIdForText(String phrase) {
+        if (phrase == null || phrase.trim().length() == 0) return 0L;
+        Context app = null;
+        SQLiteDatabase db = null;
+        Cursor c = null;
+        try {
+            app = currentApplication();
+            if (app == null) return 0L;
+            db = openPhraseDb(app);
+            if (db == null) return 0L;
+            c = db.rawQuery("SELECT _id FROM phrase WHERE status != 1 AND words = ? ORDER BY _id ASC LIMIT 1",
+                    new String[]{phrase.trim()});
+            if (c != null && c.moveToFirst()) return c.getLong(0);
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+            if (db != null) db.close();
+        }
+        return 0L;
+    }
+
+    private static boolean bindCodeIdIfUnbound(String code, long phraseId) {
+        if (phraseId <= 0) return false;
+        try {
+            Context app = currentApplication();
+            if (app == null) return false;
+            SharedPreferences sp = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
+            LinkedHashMap<String, Long> ids = readCodeIds(sp);
+            String key = normalizeCode(code);
+            if (key.length() == 0) return false;
+            Long existing = ids.get(key);
+            if (existing != null && existing > 0) return existing == phraseId;
+            ids.put(key, phraseId);
+            writeCodeIds(sp, ids);
+            lastLoadAt = 0L;
+            return true;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
+    private static String lookupCodeForPhraseId(long phraseId) {
+        if (phraseId <= 0) return null;
+        try {
+            loadPhrases();
+            return cachedIdCodes.get(phraseId);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String resolveCodeForPhrase(long phraseId, String phrase) {
+        loadPhrases();
+        if (phraseId > 0) {
+            String bound = cachedIdCodes.get(phraseId);
+            if (bound != null && bound.length() > 0) return bound;
+        }
+        String code = lookupCodeForPhrase(phrase);
+        if (code == null || code.length() == 0) return null;
+        Long boundId = cachedCodeIds.get(normalizeCode(code));
+        if (boundId != null && boundId > 0 && boundId != phraseId) return null;
+        return code;
+    }
+
+    private static LinkedHashMap<String, Long> parseCodeIds(String text) {
+        LinkedHashMap<String, Long> map = new LinkedHashMap<>();
+        try {
+            if (text == null || text.length() == 0) return map;
+            for (String raw : text.split("\n")) {
+                String line = raw.endsWith("\r") ? raw.substring(0, raw.length() - 1) : raw;
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String code = normalizeCode(line.substring(0, eq));
+                if (code.length() == 0) continue;
+                try {
+                    long id = Long.parseLong(line.substring(eq + 1).trim());
+                    if (id > 0) map.put(code, id);
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return map;
+    }
+
+    private static LinkedHashMap<String, Long> readCodeIds(SharedPreferences sp) {
+        try {
+            return parseCodeIds(sp.getString(PHRASE_KEY_IDS, ""));
+        } catch (Throwable ignored) {
+            return new LinkedHashMap<>();
+        }
+    }
+
+    private static String serializeCodeIds(Map<String, Long> ids) {
+        StringBuilder sb = new StringBuilder();
+        if (ids != null) {
+            for (Map.Entry<String, Long> e : ids.entrySet()) {
+                String code = normalizeCode(e.getKey());
+                Long id = e.getValue();
+                if (code.length() == 0 || id == null || id <= 0) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(code).append('=').append(id);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static void writeCodeIds(SharedPreferences sp, Map<String, Long> ids) {
+        sp.edit().putString(PHRASE_KEY_IDS, serializeCodeIds(ids)).commit();
+    }
+
+    private static synchronized void reconcilePhraseCodes(Context app) {
+        if (app == null) return;
+        Cursor c = null;
+        SQLiteDatabase db = null;
+        try {
+            SharedPreferences sp = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
+            String rawLines = sp.getString(PHRASE_KEY_LINES, "");
+            Map<String, String> codes = new LinkedHashMap<>(parseLines(rawLines));
+            LinkedHashMap<String, Long> oldIds = readCodeIds(sp);
+
+            LinkedHashMap<Long, String> activeRows = new LinkedHashMap<>();
+            db = openPhraseDb(app);
+            if (db == null) return;
+            c = db.rawQuery("SELECT _id, words FROM phrase WHERE status != 1 ORDER BY _id ASC", null);
+            if (c != null) {
+                while (c.moveToNext()) {
+                    long id = c.getLong(0);
+                    String w = normalizePhrase(c.getString(1));
+                    if (id > 0 && w.length() > 0) activeRows.put(id, w);
+                }
+            }
+
+            LinkedHashMap<String, String> finalCodes = new LinkedHashMap<>();
+            LinkedHashMap<String, Long> finalIds = new LinkedHashMap<>();
+            Set<Long> usedRowIds = new HashSet<>();
+
+            // 已绑定行 id 的输入码：以常用语表为准，行没了就删除，内容被改了就跟随更新。
+            for (Map.Entry<String, String> e : codes.entrySet()) {
+                String code = normalizeCode(e.getKey());
+                String value = normalizePhrase(e.getValue());
+                if (code.length() == 0 || value.length() == 0) continue;
+                Long bound = oldIds.get(code);
+                if (bound == null || bound <= 0) continue;
+                if (activeRows.containsKey(bound) && !usedRowIds.contains(bound)) {
+                    String rowWords = activeRows.get(bound);
+                    finalCodes.put(code, rowWords);
+                    finalIds.put(code, bound);
+                    usedRowIds.add(bound);
+                } else if (isPendingBindFor(code, value)) {
+                    finalCodes.put(code, value);
+                }
+            }
+
+            // 未绑定（旧版本遗留）的输入码：能对上现有常用语的补绑，对不上的作为残留清掉。
+            for (Map.Entry<String, String> e : codes.entrySet()) {
+                String code = normalizeCode(e.getKey());
+                String value = normalizePhrase(e.getValue());
+                if (code.length() == 0 || value.length() == 0 || finalCodes.containsKey(code)) continue;
+                Long bound = oldIds.get(code);
+                if (bound != null && bound > 0) continue;
+                if (isPendingBindFor(code, value)) {
+                    finalCodes.put(code, value);
+                    continue;
+                }
+                long matched = 0L;
+                for (Map.Entry<Long, String> row : activeRows.entrySet()) {
+                    if (!usedRowIds.contains(row.getKey()) && value.equals(row.getValue())) {
+                        matched = row.getKey();
+                        break;
+                    }
+                }
+                if (matched > 0) {
+                    finalCodes.put(code, value);
+                    finalIds.put(code, matched);
+                    usedRowIds.add(matched);
+                }
+            }
+
+            String cleanedLines = serializeLines(finalCodes);
+            String oldIdsText = serializeCodeIds(oldIds);
+            String newIdsText = serializeCodeIds(finalIds);
+            boolean linesChanged = !cleanedLines.equals(rawLines);
+            boolean idsChanged = !newIdsText.equals(oldIdsText);
+            if (linesChanged || idsChanged) {
+                SharedPreferences.Editor ed = sp.edit();
+                if (linesChanged) ed.putString(PHRASE_KEY_LINES, cleanedLines);
+                if (idsChanged) ed.putString(PHRASE_KEY_IDS, newIdsText);
+                ed.commit();
+                lastDedupedLines = cleanedLines;
+                lastLoadAt = 0L;
+                Log.i(TAG, "reconciled phrase codes before=" + codes.size() + " after=" + finalCodes.size()
+                        + " linesChanged=" + linesChanged + " idsChanged=" + idsChanged);
+            } else {
+                lastDedupedLines = rawLines;
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "reconcile phrase codes failed", t);
+        } finally {
+            if (c != null) c.close();
+            if (db != null) db.close();
+        }
+    }
+
+    private static boolean isPendingBindFor(String code, String phrase) {
+        String c = normalizeCode(code);
+        String p = normalizePhrase(phrase);
+        if (c.length() == 0 || p.length() == 0) return false;
+        synchronized (PENDING_NEW_BINDS) {
+            purgeExpiredPendingBinds(SystemClock.elapsedRealtime());
+            PendingBind pending = PENDING_NEW_BINDS.get(p);
+            return pending != null && c.equals(normalizeCode(pending.code));
+        }
+    }
+
+    private static void pruneCodeIds(SharedPreferences sp, String lines) {
+        Map<String, Long> ids = readCodeIds(sp);
+        if (ids.isEmpty()) return;
+        Map<String, String> codes = parseLines(lines);
+        boolean changed = false;
+        java.util.Iterator<Map.Entry<String, Long>> it = ids.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Long> e = it.next();
+            if (!codes.containsKey(e.getKey())) {
+                it.remove();
+                changed = true;
+            }
+        }
+        if (changed) writeCodeIds(sp, ids);
+    }
+
     private static String lookupCodeForPhrase(String phrase) {
-        if (phrase == null || phrase.length() == 0) return null;
+        String target = normalizePhrase(phrase);
+        if (target.length() == 0) return null;
         try {
             Map<String, String> phrases = loadPhrases();
             for (Map.Entry<String, String> entry : phrases.entrySet()) {
-                if (phrase.equals(entry.getValue())) {
+                if (target.equals(normalizePhrase(entry.getValue()))) {
                     return entry.getKey();
                 }
             }
@@ -1231,78 +1993,186 @@ public final class Hook extends XposedModule {
         return null;
     }
 
-    private static void callPhraseProvider(Context ctx, String method, String code, String phrase) {
+    private static void callPhraseProvider(Context ctx, String method, String code, String phrase,
+                                           long phraseId, String oldWords, String oldCodeHint) {
         try {
             SharedPreferences sp = ctx.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
             String lines = sp.getString(PHRASE_KEY_LINES, "");
             String newLines;
+            String normPhrase = normalizePhrase(phrase);
+            String key = normalizeCode(code);
+            LinkedHashMap<String, Long> ids = readCodeIds(sp);
             if ("upsert_phrase".equals(method)) {
-                if (code.length() == 0 || phrase == null || phrase.trim().length() == 0) return;
-                newLines = upsertLine(lines, code, phrase.trim());
+                if (normPhrase.length() == 0) return;
+                if (phraseId > 0) {
+                    String previousCode = null;
+                    for (Map.Entry<String, Long> e : ids.entrySet()) {
+                        if (e.getValue() != null && e.getValue().longValue() == phraseId) {
+                            previousCode = e.getKey();
+                            break;
+                        }
+                    }
+                    if (previousCode == null || previousCode.length() == 0) {
+                        previousCode = normalizeCode(oldCodeHint);
+                    }
+                    if (previousCode.length() > 0 && !previousCode.equals(key)) {
+                        lines = removeCodeForRow(lines, ids, previousCode, phraseId, oldWords);
+                    }
+                    String oldNorm = normalizePhrase(oldWords);
+                    if (oldNorm.length() > 0 && !oldNorm.equals(normPhrase)) {
+                        lines = replacePhraseValueForRow(lines, ids, oldNorm, normPhrase, phraseId);
+                    }
+                }
+                newLines = setPhraseCodeForRow(lines, key, normPhrase, phraseId, ids);
+                if (key.length() > 0 && phraseId <= 0) {
+                    rememberPendingBind(normPhrase, key);
+                }
             } else if ("remove_code".equals(method)) {
-                newLines = removeLine(lines, code);
+                newLines = removeLine(lines, key);
             } else {
                 return;
             }
             boolean ok = sp.edit().putString(PHRASE_KEY_LINES, newLines).commit();
+            Map<String, String> currentCodes = parseLines(newLines);
+            java.util.Iterator<Map.Entry<String, Long>> idIt = ids.entrySet().iterator();
+            while (idIt.hasNext()) {
+                if (!currentCodes.containsKey(idIt.next().getKey())) idIt.remove();
+            }
+            if ("upsert_phrase".equals(method) && key.length() > 0 && phraseId > 0) {
+                ids.put(key, phraseId);
+            } else if (key.length() > 0) {
+                ids.remove(key);
+            }
+            writeCodeIds(sp, ids);
             lastLoadAt = 0L;
-            Log.i(TAG, "phrase local " + method + " code=" + code + " ok=" + ok);
+            Log.i(TAG, "phrase local " + method + " code=" + key + " id=" + phraseId + " ok=" + ok);
         } catch (Throwable t) {
             Log.e(TAG, "phrase local save failed", t);
         }
     }
 
-    private static String upsertLine(String lines, String code, String phrase) {
-        ArrayList<String> out = new ArrayList<>();
-        boolean replaced = false;
-        if (lines != null && lines.length() > 0) {
-            for (String raw : lines.split("\r?\n", -1)) {
-                String line = raw.trim();
-                if (line.length() > 0 && !line.startsWith("#") && line.indexOf('=') > 0) {
-                    String key = normalizeCode(line.substring(0, line.indexOf('=')));
-                    if (key.equals(code)) {
-                        out.add(code + "=" + phrase);
-                        replaced = true;
-                        continue;
-                    }
-                }
-                if (raw.length() > 0) out.add(raw);
+    private static void purgeExpiredPendingBinds(long now) {
+        java.util.Iterator<Map.Entry<String, PendingBind>> it = PENDING_NEW_BINDS.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, PendingBind> e = it.next();
+            if (e.getValue() == null || now - e.getValue().at > PENDING_BIND_TTL_MS) {
+                it.remove();
             }
         }
-        if (!replaced) out.add(code + "=" + phrase);
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < out.size(); i++) {
-            if (i > 0) sb.append('\n');
-            sb.append(out.get(i));
+    }
+
+    private static void rememberPendingBind(String phrase, String code) {
+        String p = normalizePhrase(phrase);
+        String c = normalizeCode(code);
+        if (p.length() == 0 || c.length() == 0) return;
+        synchronized (PENDING_NEW_BINDS) {
+            long now = SystemClock.elapsedRealtime();
+            purgeExpiredPendingBinds(now);
+            PENDING_NEW_BINDS.put(p, new PendingBind(c, now));
         }
-        return sb.toString();
+    }
+
+    private static void bindPendingCodeToId(String words, long phraseId) {
+        if (phraseId <= 0) return;
+        String phrase = normalizePhrase(words);
+        if (phrase.length() == 0) return;
+        PendingBind pending;
+        synchronized (PENDING_NEW_BINDS) {
+            long now = SystemClock.elapsedRealtime();
+            purgeExpiredPendingBinds(now);
+            pending = PENDING_NEW_BINDS.remove(phrase);
+        }
+        if (pending == null) return;
+        try {
+            Context app = currentApplication();
+            if (app == null) return;
+            SharedPreferences sp = app.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
+            String lines = sp.getString(PHRASE_KEY_LINES, "");
+            String mapped = parseLines(lines).get(pending.code);
+            if (mapped == null || !phrase.equals(normalizePhrase(mapped))) {
+                Log.i(TAG, "pending bind skipped code=" + pending.code + " id=" + phraseId);
+                return;
+            }
+            LinkedHashMap<String, Long> ids = readCodeIds(sp);
+            ids.put(pending.code, phraseId);
+            writeCodeIds(sp, ids);
+            lastLoadAt = 0L;
+            Log.i(TAG, "bound new phrase id=" + phraseId + " code=" + pending.code);
+        } catch (Throwable t) {
+            Log.e(TAG, "pending bind failed", t);
+        }
+    }
+
+    private static String setPhraseCodeForRow(String lines, String code, String phrase,
+                                              long phraseId, LinkedHashMap<String, Long> ids) {
+        String key = normalizeCode(code);
+        String value = normalizePhrase(phrase);
+        if (value.length() == 0) return lines;
+        if (key.length() > 0) {
+            ids.remove(key);
+        }
+        Map<String, String> map = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : parseLines(lines).entrySet()) {
+            String k = e.getKey();
+            if (key.length() > 0 && key.equals(k)) continue;
+            String v = normalizePhrase(e.getValue());
+            if (value.equals(v)) {
+                Long bound = ids.get(k);
+                if (phraseId > 0 && bound != null && bound.longValue() == phraseId) {
+                    ids.remove(k);
+                    continue;
+                }
+            }
+            map.put(k, v);
+        }
+        if (key.length() > 0) {
+            map.put(key, value);
+            if (phraseId > 0) {
+                ids.put(key, phraseId);
+            }
+        }
+        return serializeLines(map);
+    }
+
+    private static String upsertLine(String lines, String code, String phrase) {
+        String key = normalizeCode(code);
+        String value = normalizePhrase(phrase);
+        if (key.length() == 0 || value.length() == 0) return lines;
+        Map<String, String> map = new LinkedHashMap<>(parseLines(lines));
+        map.put(key, value);
+        return serializeLines(map);
     }
 
     private static String removeLine(String lines, String code) {
-        ArrayList<String> out = new ArrayList<>();
-        if (lines != null && lines.length() > 0) {
-            for (String raw : lines.split("\r?\n", -1)) {
-                String line = raw.trim();
-                if (line.length() > 0 && !line.startsWith("#") && line.indexOf('=') > 0) {
-                    String key = normalizeCode(line.substring(0, line.indexOf('=')));
-                    if (key.equals(code)) continue;
-                }
-                if (raw.length() > 0) out.add(raw);
-            }
+        String key = normalizeCode(code);
+        if (key.length() == 0) return lines;
+        Map<String, String> map = new LinkedHashMap<>(parseLines(lines));
+        map.remove(key);
+        return serializeLines(map);
+    }
+
+    private static boolean isValidInputCode(String raw) {
+        if (raw == null) return true;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = Character.toLowerCase(raw.charAt(i));
+            if (Character.isWhitespace(c)) continue;
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') continue;
+            return false;
         }
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < out.size(); i++) {
-            if (i > 0) sb.append('\n');
-            sb.append(out.get(i));
-        }
-        return sb.toString();
+        return true;
     }
 
     private static String normalizeCode(String raw) {
         if (raw == null) return "";
-        String code = raw.trim().toLowerCase(Locale.ROOT)
-                .replace("'", "").replace("\u2019", "").replace(" ", "");
-        return code.length() > 24 ? code.substring(0, 24) : code;
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        StringBuilder sb = new StringBuilder(lower.length());
+        for (int i = 0; i < lower.length(); i++) {
+            char c = lower.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static int dp(Context ctx, int value) {
@@ -1400,10 +2270,6 @@ public final class Hook extends XposedModule {
     }
 
     private static final ThreadLocal<Boolean> CLICK_ADJUSTING = new ThreadLocal<>();
-    private static final Object PENDING_LOCK = new Object();
-    private static volatile String PENDING_FIX_TEXT = null;
-    private static volatile Object PENDING_FIX_CAND = null;
-    private static volatile long PENDING_FIX_AT = 0L;
 
     private void hookClick(Class<?> clazz, String serviceField, String listField, String id) throws Exception {
         Method click = findMethod(clazz, "g", 1);
@@ -1414,76 +2280,27 @@ public final class Hook extends XposedModule {
             }
             CLICK_ADJUSTING.set(Boolean.TRUE);
             try {
-                Object arg = chain.getArg(0);
-                if (arg instanceof Integer) {
-                    Object self = chain.getThisObject();
-                    Object service = getFieldValue(self, serviceField);
-                    int index = (Integer) arg;
-                    Object listObj = getFieldValue(self, listField);
-                    List<?> selfList = listObj instanceof List ? (List<?>) listObj : null;
-                    List<?> shownList = getShownList(service);
-                    // 点击 lambda 里捕获的 selfList 就是界面上实际显示的那一份列表，优先用它定位
-                    List<?> displayList = (selfList != null && index >= 0 && index < selfList.size()) ? selfList : shownList;
-                    Object displayCand = displayList != null && index >= 0 && index < displayList.size() ? displayList.get(index) : null;
-
-                    Object candidateManager = service == null ? null : getFieldValue(service, "candidateManager");
-                    List<?> nativeList = null;
-                    if (candidateManager != null) {
-                        Object nativeValue = getStateValue(getFieldValue(candidateManager, "i"));
-                        if (nativeValue instanceof List) {
-                            nativeList = (List<?>) nativeValue;
+                try {
+                    Object arg = chain.getArg(0);
+                    if (arg instanceof Integer) {
+                        Object self = chain.getThisObject();
+                        int index = (Integer) arg;
+                        Object service = getFieldValue(self, serviceField);
+                        Object listObj = getFieldValue(self, listField);
+                        List<?> selfList = listObj instanceof List ? (List<?>) listObj : null;
+                        List<?> shownList = getShownList(service);
+                        List<?> displayList = (selfList != null && index >= 0 && index < selfList.size())
+                                ? selfList : shownList;
+                        Object displayCand = displayList != null && index >= 0 && index < displayList.size()
+                                ? displayList.get(index) : null;
+                        if (isOurCandidate(displayCand)) {
+                            commitPhrase(service, candidateText(displayCand));
+                            return null;
                         }
                     }
-                    log(Log.INFO, TAG, "click " + id + " idx=" + index
-                            + " shown=" + safeCandidateText(displayCand) + (isOurCandidate(displayCand) ? "[OUR]" : "")
-                            + " shownN=" + (displayList != null ? displayList.size() : -1)
-                            + " selfN=" + (selfList != null ? selfList.size() : -1)
-                            + " in0=" + listHead(shownList, 4)
-                            + " cb2=" + listHead(nativeList, 4));
-                    if (isOurCandidate(displayCand)) {
-                        synchronized (PENDING_LOCK) {
-                            PENDING_FIX_TEXT = null;
-                            PENDING_FIX_CAND = null;
-                            PENDING_FIX_AT = 0L;
-                        }
-                        commitPhrase(service, candidateText(displayCand));
-                        return null;
-                    }
-
-                    // 不改点击下标：直接把原生提交要读的那份候选列表对齐成界面点击的这份列表，
-                    // 这样 index 读出来的就一定是手指点中的候选，不会落到相邻的下一位。
-                    if (displayCand != null && service != null && displayList != null) {
-                        if (candidateManager != null) {
-                            Object listState = getFieldValue(candidateManager, "i");
-                            setStateValue(listState, new ArrayList<Object>(displayList));
-                        }
-                        if (shownList != null) {
-                            Object in0Obj = getFieldValue(service, "decodingInfo");
-                            if (in0Obj != null) {
-                                try {
-                                    setStateValue(getFieldValue(in0Obj, "a"), new ArrayList<Object>(displayList));
-                                } catch (Throwable ignored) {
-                                }
-                            }
-                        }
-                        String expect = null;
-                        try {
-                            expect = candidateText(displayCand);
-                        } catch (Throwable ignored) {
-                        }
-                        if (expect != null && expect.length() > 0 && displayList.size() > 0) {
-                            synchronized (PENDING_LOCK) {
-                                PENDING_FIX_TEXT = expect;
-                                PENDING_FIX_CAND = displayCand;
-                                PENDING_FIX_AT = SystemClock.elapsedRealtime();
-                            }
-                        }
-                    }
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "click handle failed", t);
                 }
-            } catch (Throwable t) {
-                log(Log.ERROR, TAG, "click handle failed", t);
-            }
-            try {
                 return chain.proceed();
             } finally {
                 CLICK_ADJUSTING.remove();
@@ -1633,7 +2450,7 @@ public final class Hook extends XposedModule {
             lastLoggedCode = rawCode;
             Log.d(TAG, "composing=" + rawCode + " normalized=" + normalized + " known=" + phrases.containsKey(normalized));
         }
-        if (normalized.length() == 0 || normalized.length() > 24) {
+        if (normalized.length() == 0) {
             return;
         }
         String phrase = phrases.get(normalized);
@@ -1681,21 +2498,36 @@ public final class Hook extends XposedModule {
                 }
                 if (!isCodesEnabled(context)) {
                     cachedPhrases = Collections.emptyMap();
+                    cachedCodeIds = Collections.emptyMap();
+                    cachedIdCodes = Collections.emptyMap();
                     lastLoadAt = now;
                     return cachedPhrases;
                 }
                 ContentResolver resolver = context.getContentResolver();
                 Map<String, String> merged = new LinkedHashMap<>();
+                LinkedHashMap<String, Long> ids = new LinkedHashMap<>();
                 if (PHRASE_PACKAGE.equals(context.getPackageName())) {
-                    String localText = context.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE)
-                            .getString(PHRASE_KEY_LINES, "");
-                    merged.putAll(parseLines(localText));
+                    reconcilePhraseCodes(context);
+                    SharedPreferences sp = context.getSharedPreferences(PHRASE_PREFS, Context.MODE_PRIVATE);
+                    merged.putAll(parseLines(sp.getString(PHRASE_KEY_LINES, "")));
+                    ids.putAll(readCodeIds(sp));
                 } else {
-                    String bridgeText = queryLines(resolver, PHRASE_BRIDGE_URI);
-                    if (bridgeText == null) bridgeText = "";
-                    merged.putAll(parseLines(bridgeText));
+                    BridgeData data = queryBridgeData(resolver, PHRASE_BRIDGE_URI);
+                    merged.putAll(parseLines(data.lines));
+                    ids.putAll(parseCodeIds(data.codeIds));
                 }
                 cachedPhrases = Collections.unmodifiableMap(merged);
+                LinkedHashMap<String, Long> cleanIds = new LinkedHashMap<>();
+                LinkedHashMap<Long, String> idCodes = new LinkedHashMap<>();
+                for (Map.Entry<String, Long> e : ids.entrySet()) {
+                    if (!merged.containsKey(e.getKey()) || e.getValue() == null || e.getValue() <= 0) continue;
+                    cleanIds.put(e.getKey(), e.getValue());
+                    if (!idCodes.containsKey(e.getValue())) {
+                        idCodes.put(e.getValue(), e.getKey());
+                    }
+                }
+                cachedCodeIds = Collections.unmodifiableMap(cleanIds);
+                cachedIdCodes = Collections.unmodifiableMap(idCodes);
                 lastLoadAt = now;
                 return cachedPhrases;
             } catch (Throwable t) {
@@ -1732,21 +2564,32 @@ public final class Hook extends XposedModule {
         return true;
     }
 
-    private static String queryLines(ContentResolver resolver, String uri) {
+    private static final class BridgeData {
+        final String lines;
+        final String codeIds;
+
+        BridgeData(String lines, String codeIds) {
+            this.lines = lines == null ? "" : lines;
+            this.codeIds = codeIds == null ? "" : codeIds;
+        }
+    }
+
+    private static BridgeData queryBridgeData(ContentResolver resolver, String uri) {
         Cursor cursor = null;
         try {
             cursor = resolver.query(Uri.parse(uri), null, null, null, null);
             if (cursor == null || !cursor.moveToFirst()) {
-                Log.i(TAG, "queryLines empty cursor " + uri);
-                return "";
+                Log.i(TAG, "queryBridge empty cursor " + uri);
+                return new BridgeData("", "");
             }
-            int index = cursor.getColumnIndex("lines");
-            String value = index < 0 ? "" : cursor.getString(index);
-            Log.i(TAG, "queryLines " + uri + " len=" + (value == null ? -1 : value.length()));
-            return value == null ? "" : value;
+            int linesIdx = cursor.getColumnIndex("lines");
+            int idsIdx = cursor.getColumnIndex("code_ids");
+            String lines = linesIdx < 0 ? "" : cursor.getString(linesIdx);
+            String codeIds = idsIdx < 0 ? "" : cursor.getString(idsIdx);
+            return new BridgeData(lines, codeIds);
         } catch (Throwable t) {
-            Log.e(TAG, "query lines failed " + uri, t);
-            return "";
+            Log.e(TAG, "query bridge failed " + uri, t);
+            return new BridgeData("", "");
         } finally {
             if (cursor != null) cursor.close();
         }
@@ -1757,23 +2600,82 @@ public final class Hook extends XposedModule {
             return Collections.emptyMap();
         }
         Map<String, String> map = new LinkedHashMap<>();
-        String[] lines = text.split("\\r?\\n");
+        String[] lines = text.split("\n", -1);
+        String currentCode = null;
+        StringBuilder currentValue = null;
         for (String raw : lines) {
-            String line = raw.trim();
-            if (line.length() == 0 || line.startsWith("#")) {
-                continue;
-            }
+            String line = raw.endsWith("\r") ? raw.substring(0, raw.length() - 1) : raw;
             int eq = line.indexOf('=');
-            if (eq <= 0) {
-                continue;
-            }
-            String code = line.substring(0, eq).trim().toLowerCase(Locale.ROOT);
-            String phrase = line.substring(eq + 1).trim();
-            if (code.length() > 0 && phrase.length() > 0) {
-                map.put(code, phrase);
+            String keyPart = eq > 0 ? line.substring(0, eq) : "";
+            if (eq > 0 && isCodeKey(keyPart)) {
+                putParsedPhrase(map, currentCode, currentValue);
+                String key = normalizeCode(keyPart);
+                currentCode = key;
+                currentValue = new StringBuilder(line.substring(eq + 1));
+            } else if (currentValue != null) {
+                currentValue.append('\n').append(line);
             }
         }
+        putParsedPhrase(map, currentCode, currentValue);
         return Collections.unmodifiableMap(map);
+    }
+
+    private static void putParsedPhrase(Map<String, String> map, String code, StringBuilder rawValue) {
+        if (code == null || code.length() == 0 || rawValue == null) return;
+        String value = normalizePhrase(decodePhraseValue(rawValue.toString()));
+        if (value.length() > 0) {
+            map.put(code, value);
+        }
+    }
+
+    private static boolean isCodeKey(String raw) {
+        String key = raw == null ? "" : raw.trim();
+        if (key.length() == 0) return false;
+        for (int i = 0; i < key.length(); i++) {
+            char c = Character.toLowerCase(key.charAt(i));
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '\'' || c == '_' || c == '-') continue;
+            return false;
+        }
+        return true;
+    }
+
+    private static String normalizePhrase(String phrase) {
+        if (phrase == null) return "";
+        return phrase.replace("\r\n", "\n").replace('\r', '\n').trim();
+    }
+
+    private static String encodePhraseValue(String phrase) {
+        try {
+            return "b64:" + Base64.encodeToString(phrase.getBytes("UTF-8"), Base64.NO_WRAP);
+        } catch (Throwable t) {
+            return phrase.replace('\n', ' ');
+        }
+    }
+
+    private static String decodePhraseValue(String raw) {
+        if (raw == null) return "";
+        String value = raw.trim();
+        if (value.startsWith("b64:")) {
+            try {
+                return new String(Base64.decode(value.substring(4), Base64.DEFAULT), "UTF-8");
+            } catch (Throwable t) {
+                return value;
+            }
+        }
+        return value;
+    }
+
+    private static String serializeLines(Map<String, String> map) {
+        if (map == null || map.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            String code = normalizeCode(e.getKey());
+            String phrase = normalizePhrase(e.getValue());
+            if (code.length() == 0 || phrase.length() == 0) continue;
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(code).append('=').append(encodePhraseValue(phrase));
+        }
+        return sb.toString();
     }
 
     private static Context currentApplication() throws Exception {
@@ -1813,6 +2715,18 @@ public final class Hook extends XposedModule {
     private static String candidateText(Object candidate) throws Exception {
         Object text = getFieldValue(candidate, "a");
         return text instanceof String ? (String) text : "";
+    }
+
+    private static Object immediateUnitResult(Object service) {
+        try {
+            ClassLoader cl = service.getClass().getClassLoader();
+            Class<?> unit = Class.forName("iw5", false, cl);
+            Field field = unit.getDeclaredField("a");
+            field.setAccessible(true);
+            return field.get(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static void commitPhrase(Object service, String phrase) throws Exception {
@@ -2049,9 +2963,12 @@ public final class Hook extends XposedModule {
                         .setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                     Object result = chain.proceed();
                     try {
+                        Object adapterObj = chain.getThisObject();
                         Object holder = chain.getArg(0);
+                        Object posObj = chain.getArg(1);
+                        int pos = posObj instanceof Integer ? (Integer) posObj : -1;
                         if (holder != null) {
-                            decorateInputMethodPhraseItem(holder);
+                            decorateInputMethodPhraseItem(adapterObj, holder, pos);
                         }
                     } catch (Throwable t) {
                         Log.e(TAG, "inputmethod phrase code decorate failed", t);
@@ -2077,37 +2994,16 @@ public final class Hook extends XposedModule {
     private void hookInputMethodPhrasePopup(ClassLoader cl) throws Exception {
         Class<?> popupCls = Class.forName("com.miui.inputmethod.InputMethodClipboardPhrasePopupView", false, cl);
         Method startAdd = findMethod(popupCls, "startAddPhraseActivity", 0);
-        hook(startAdd).setId("xiaoai-inputmethod-phrase-add-overlay")
+        hook(startAdd).setId("xiaoai-inputmethod-phrase-add")
                 .setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
-            try {
-                Object popup = chain.getThisObject();
-                InputMethodService svc = resolveImeService(popup);
-                View anchor = resolvePopupAnchor(popup, svc);
-                Log.i(TAG, "intercept startAddPhraseActivity -> overlay");
-                showPhraseEditorOverlay(svc, anchor, "", "", 0L, "", "");
-            } catch (Throwable t) {
-                Log.e(TAG, "show add phrase overlay failed", t);
-            }
-            return null;
+            Log.i(TAG, "startAddPhraseActivity -> system editor");
+            return chain.proceed();
         });
         Method startEdit = findMethod(popupCls, "startEditPhraseActivity", 1);
-        hook(startEdit).setId("xiaoai-inputmethod-phrase-edit-overlay")
+        hook(startEdit).setId("xiaoai-inputmethod-phrase-edit")
                 .setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
-            try {
-                Object popup = chain.getThisObject();
-                Object entity = chain.getArg(0);
-                InputMethodService svc = resolveImeService(popup);
-                View anchor = resolvePopupAnchor(popup, svc);
-                String words = readEntityString(entity, "getWords", "words");
-                long id = readEntityLong(entity, "getId", "_id");
-                String originalCode = lookupCodeForPhrase(words);
-                if (originalCode == null) originalCode = "";
-                Log.i(TAG, "intercept startEditPhraseActivity -> overlay words=" + words + " id=" + id);
-                showPhraseEditorOverlay(svc, anchor, words, originalCode, id, words, originalCode);
-            } catch (Throwable t) {
-                Log.e(TAG, "show edit phrase overlay failed", t);
-            }
-            return null;
+            Log.i(TAG, "startEditPhraseActivity -> system editor");
+            return chain.proceed();
         });
         Log.i(TAG, "inputmethod phrase popup hooked via " + cl);
     }
@@ -2173,6 +3069,143 @@ public final class Hook extends XposedModule {
         return 0L;
     }
 
+    private static boolean isPhraseOverlayShowing() {
+        return activePhraseDialog != null || activePhraseOverlay != null;
+    }
+
+    private static void closePhraseOverlay() {
+        Dialog d = activePhraseDialog;
+        activePhraseDialog = null;
+        if (d != null) {
+            try {
+                d.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+        PopupWindow p = activePhraseOverlay;
+        activePhraseOverlay = null;
+        if (p != null) {
+            try {
+                p.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    static void observeOverlayImeTouch(MotionEvent ev) {
+        try {
+            if (ev == null) return;
+            if (!isPhraseOverlayShowing() || overlayActiveField == null) return;
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                overlayLastDownX = ev.getX();
+                overlayLastDownY = ev.getY();
+                overlayLastDownAt = SystemClock.uptimeMillis();
+                if (isOverlayBackspacePoint(ev.getX(), ev.getY())) {
+                    EditText et = overlayActiveField;
+                    overlayBackspaceField = et;
+                    overlayBackspaceSnapshot = et.getText() == null ? "" : et.getText().toString();
+                    Log.i(TAG, "overlay backspace down x=" + ev.getX() + " y=" + ev.getY()
+                            + " len=" + overlayBackspaceSnapshot.length());
+                } else {
+                    overlayBackspaceField = null;
+                    overlayBackspaceSnapshot = null;
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                EditText et = overlayBackspaceField;
+                if (et != null) {
+                    float dx = ev.getX() - overlayLastDownX;
+                    float dy = ev.getY() - overlayLastDownY;
+                    float density = et.getResources().getDisplayMetrics().density;
+                    float threshold = 28f * density;
+                    Log.i(TAG, "overlay backspace up dx=" + dx + " dy=" + dy
+                            + " action=" + action + " dur=" + (SystemClock.uptimeMillis() - overlayLastDownAt));
+                    if (action == MotionEvent.ACTION_UP && Math.abs(dx) < 70f * density) {
+                        if (dy < -threshold) {
+                            String backup = overlayBackspaceSnapshot;
+                            overlayClearField(et);
+                            if (backup != null && backup.length() > 0) {
+                                overlayClearedBackup = backup;
+                                overlayClearedField = et;
+                            }
+                            Log.i(TAG, "overlay swipe up clear len=" + (backup == null ? 0 : backup.length()));
+                        } else if (dy > threshold) {
+                            String backup = overlayClearedBackup != null ? overlayClearedBackup : overlayBackspaceSnapshot;
+                            if (backup != null && backup.length() > 0) {
+                                overlayRestoreField(et, backup);
+                                Log.i(TAG, "overlay swipe down restore len=" + backup.length());
+                            }
+                            overlayClearedBackup = null;
+                            overlayClearedField = null;
+                        }
+                    }
+                    overlayBackspaceField = null;
+                    overlayBackspaceSnapshot = null;
+                }
+            } else if (action == MotionEvent.ACTION_MOVE && overlayBackspaceField != null) {
+                float dy = ev.getY() - overlayLastDownY;
+                float density = overlayBackspaceField.getResources().getDisplayMetrics().density;
+                if (Math.abs(dy) > 14f * density) overlayBackspaceDragged = true;
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "overlay touch observe failed", t);
+        }
+    }
+
+    private static boolean isOverlayBackspacePoint(float x, float y) {
+        EditText et = overlayActiveField;
+        if (et == null) return false;
+        float density = et.getResources().getDisplayMetrics().density;
+        long now = SystemClock.uptimeMillis();
+        if (overlayBackspaceX >= 0f && now - overlayBackspaceAt < 10L * 60L * 1000L) {
+            return Math.abs(x - overlayBackspaceX) < 55f * density
+                    && Math.abs(y - overlayBackspaceY) < 55f * density;
+        }
+        int w = et.getResources().getDisplayMetrics().widthPixels;
+        int h = et.getResources().getDisplayMetrics().heightPixels;
+        return x > w * 0.78f && y > h * 0.68f && y < h * 0.90f;
+    }
+
+    private static void noteOverlayBackspaceTouch() {
+        long now = SystemClock.uptimeMillis();
+        if (overlayLastDownAt > 0L && now - overlayLastDownAt < 1500L) {
+            overlayBackspaceX = overlayLastDownX;
+            overlayBackspaceY = overlayLastDownY;
+            overlayBackspaceAt = now;
+        }
+    }
+
+    private static void overlayClearField(final EditText et) {
+        if (et == null) return;
+        if (!isOverlayMainThread()) {
+            runOverlayOnMain(() -> overlayClearField(et));
+            return;
+        }
+        try {
+            clearOverlayComposing(et);
+            Editable ed = et.getText();
+            if (ed != null) ed.clear();
+            et.setSelection(0);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void overlayRestoreField(final EditText et, final String text) {
+        if (et == null || text == null) return;
+        if (!isOverlayMainThread()) {
+            runOverlayOnMain(() -> overlayRestoreField(et, text));
+            return;
+        }
+        try {
+            clearOverlayComposing(et);
+            et.setText(text);
+            Editable ed = et.getText();
+            int len = ed == null ? 0 : ed.length();
+            et.setSelection(len);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void showPhraseEditorOverlay(final InputMethodService svc, final View anchor,
                                                 final String initialWords, final String initialCode,
                                                 final long editId, final String originalWords,
@@ -2188,13 +3221,7 @@ public final class Hook extends XposedModule {
         }
         try {
             ensureOverlayInputHook(svc);
-            if (activePhraseOverlay != null) {
-                try {
-                    activePhraseOverlay.dismiss();
-                } catch (Throwable ignored) {
-                }
-                activePhraseOverlay = null;
-            }
+            closePhraseOverlay();
             final Context ctx = svc;
             boolean night = (ctx.getResources().getConfiguration().uiMode
                     & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
@@ -2211,6 +3238,8 @@ public final class Hook extends XposedModule {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             root.setBackgroundColor(Color.argb(110, 0, 0, 0));
             root.setClickable(true);
+            root.getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus ->
+                    Log.i(TAG, "overlay window focus=" + hasFocus));
 
             LinearLayout card = new LinearLayout(ctx);
             card.setOrientation(LinearLayout.VERTICAL);
@@ -2242,15 +3271,21 @@ public final class Hook extends XposedModule {
             wordsEdit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
             wordsEdit.setTextColor(textColor);
             wordsEdit.setHintTextColor(hintColor);
-            wordsEdit.setHint("输入常用语内容");
+            wordsEdit.setHint("输入常用语内容（最多 1000 字）");
             wordsEdit.setGravity(Gravity.TOP | Gravity.START);
             wordsEdit.setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12));
             wordsEdit.setBackground(roundRectDrawable(fieldBg, dp(ctx, 12)));
             wordsEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
             wordsEdit.setSingleLine(false);
-            wordsEdit.setMinLines(4);
+            wordsEdit.setMinLines(5);
             wordsEdit.setMaxLines(5);
+            wordsEdit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(1000)});
+            enforceMaxLength(wordsEdit, 1000);
             wordsEdit.setHorizontallyScrolling(false);
+            wordsEdit.setFocusable(true);
+            wordsEdit.setFocusableInTouchMode(true);
+            wordsEdit.setClickable(true);
+            wordsEdit.setLongClickable(true);
             wordsEdit.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_ENTER_ACTION
                     | android.view.inputmethod.EditorInfo.IME_ACTION_NONE);
             LinearLayout.LayoutParams wordsLp = new LinearLayout.LayoutParams(
@@ -2259,6 +3294,26 @@ public final class Hook extends XposedModule {
             String startWords = initialWords == null ? "" : initialWords;
             wordsEdit.setText(startWords);
             if (startWords.length() > 0) wordsEdit.setSelection(startWords.length());
+
+            final TextView wordsCount = new TextView(ctx);
+            wordsCount.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            wordsCount.setTextColor(hintColor);
+            wordsCount.setGravity(Gravity.END);
+            final Runnable updateWordsCount = () -> {
+                CharSequence cs = wordsEdit.getText();
+                int len = cs == null ? 0 : cs.length();
+                wordsCount.setText(len + "/1000");
+            };
+            updateWordsCount.run();
+            LinearLayout.LayoutParams wordsCountLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            wordsCountLp.topMargin = dp(ctx, 2);
+            card.addView(wordsCount, wordsCountLp);
+            wordsEdit.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(Editable s) { updateWordsCount.run(); }
+            });
 
             View divider = new View(ctx);
             divider.setBackgroundColor(dividerColor);
@@ -2284,24 +3339,8 @@ public final class Hook extends XposedModule {
             String startCode = normalizeCode(initialCode);
             codeEdit.setText(startCode);
             if (startCode.length() > 0) codeEdit.setSelection(startCode.length());
-            final boolean[] codeGuard = new boolean[]{false};
-            codeEdit.addTextChangedListener(new TextWatcher() {
-                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-                @Override public void afterTextChanged(Editable s) {
-                    if (codeGuard[0]) return;
-                    String raw = s == null ? "" : s.toString();
-                    String clean = normalizeCode(raw);
-                    if (!clean.equals(raw)) {
-                        codeGuard[0] = true;
-                        codeEdit.setText(clean);
-                        codeEdit.setSelection(clean.length());
-                        codeGuard[0] = false;
-                    }
-                }
-            });
-
             final View.OnFocusChangeListener overlayFocus = (v, hasFocus) -> {
+                Log.i(TAG, "overlay field focus=" + hasFocus + " field=" + (v == codeEdit ? "code" : "words"));
                 if (hasFocus && v instanceof EditText) {
                     setOverlayActiveField((EditText) v);
                     try {
@@ -2371,40 +3410,69 @@ public final class Hook extends XposedModule {
             if (kbH <= dp(ctx, 160)) kbH = Math.round(decorH * 0.42f);
             int overlayH = Math.max(dp(ctx, 320), decorH - kbH);
             Log.i(TAG, "overlay size decorH=" + decorH + " kbH=" + kbH + " overlayH=" + overlayH);
-            final PopupWindow pw = new PopupWindow(root,
-                    ViewGroup.LayoutParams.MATCH_PARENT, overlayH, true);
-            activePhraseOverlay = pw;
-            pw.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            pw.setOutsideTouchable(false);
-            pw.setTouchModal(false);
-            pw.setTouchable(true);
-            pw.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
-            pw.setOnDismissListener(() -> {
+            final Dialog dlg = new Dialog(ctx);
+            try {
+                dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            } catch (Throwable ignored) {
+            }
+            try {
+                Window dw = dlg.getWindow();
+                if (dw != null) {
+                    dw.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                    dw.setType(WindowManager.LayoutParams.TYPE_INPUT_METHOD_DIALOG);
+                    WindowManager.LayoutParams dlp = dw.getAttributes();
+                    dlp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                    dlp.height = overlayH;
+                    dlp.gravity = Gravity.TOP;
+                    dlp.x = 0;
+                    dlp.y = 0;
+                    dlp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
+                            | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
+                    try {
+                        View imeDec = svc.getWindow().getWindow().getDecorView();
+                        if (imeDec != null) dlp.token = imeDec.getWindowToken();
+                    } catch (Throwable ignored) {
+                    }
+                    dw.setAttributes(dlp);
+                }
+                dlg.setContentView(root);
+            } catch (Throwable ignored) {
+            }
+            dlg.setCanceledOnTouchOutside(false);
+            final PopupWindow[] pwHolder = new PopupWindow[1];
+            final Runnable closeOverlay = () -> {
+                try {
+                    if (dlg.isShowing()) dlg.dismiss();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    if (pwHolder[0] != null) pwHolder[0].dismiss();
+                } catch (Throwable ignored) {
+                }
+            };
+            dlg.setOnDismissListener(d -> {
+                if (activePhraseDialog == dlg) activePhraseDialog = null;
                 restoreOverlayConnections();
                 clearOverlayInputState();
                 overlayCodeEdit = null;
                 overlayImeService = null;
-                if (activePhraseOverlay == pw) activePhraseOverlay = null;
             });
 
-            cancelBtn.setOnClickListener(v -> {
-                try {
-                    pw.dismiss();
-                } catch (Throwable ignored) {
-                }
-            });
+            cancelBtn.setOnClickListener(v -> closeOverlay.run());
             confirmBtn.setOnClickListener(v -> {
                 String w = wordsEdit.getText() == null ? "" : wordsEdit.getText().toString().trim();
                 if (w.isEmpty()) {
                     Toast.makeText(ctx, "请输入常用语", Toast.LENGTH_SHORT).show();
                     return;
                 }
-                String code = normalizeCode(codeEdit.getText() == null ? "" : codeEdit.getText().toString());
-                boolean ok = savePhraseFromOverlay(ctx, editId, w, code, originalWords, originalCodeIn);
-                try {
-                    pw.dismiss();
-                } catch (Throwable ignored) {
+                String rawCode = codeEdit.getText() == null ? "" : codeEdit.getText().toString().trim();
+                if (!isValidInputCode(rawCode)) {
+                    Toast.makeText(ctx, "输入码仅支持字母、数字、- 和 _", Toast.LENGTH_SHORT).show();
+                    return;
                 }
+                String code = normalizeCode(rawCode);
+                boolean ok = savePhraseFromOverlay(ctx, editId, w, code, originalWords, originalCodeIn);
+                closeOverlay.run();
                 Toast.makeText(ctx, ok ? "已保存" : "保存失败", Toast.LENGTH_SHORT).show();
             });
 
@@ -2423,7 +3491,40 @@ public final class Hook extends XposedModule {
             }
             Log.i(TAG, "show phrase overlay overlayH=" + overlayH + " editId=" + editId);
             overlayImeService = svc;
-            pw.showAtLocation(showAnchor, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, 0);
+            activePhraseDialog = dlg;
+            try {
+                dlg.show();
+                Log.i(TAG, "phrase overlay dialog shown");
+            } catch (Throwable t) {
+                Log.e(TAG, "phrase overlay dialog failed, fallback popup", t);
+                activePhraseDialog = null;
+                try {
+                    dlg.dismiss();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    android.view.ViewParent vp = root.getParent();
+                    if (vp instanceof ViewGroup) ((ViewGroup) vp).removeView(root);
+                } catch (Throwable ignored) {
+                }
+                final PopupWindow pw = new PopupWindow(root,
+                        ViewGroup.LayoutParams.MATCH_PARENT, overlayH, true);
+                pwHolder[0] = pw;
+                activePhraseOverlay = pw;
+                pw.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                pw.setOutsideTouchable(false);
+                pw.setTouchModal(false);
+                pw.setTouchable(true);
+                pw.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
+                pw.setOnDismissListener(() -> {
+                    restoreOverlayConnections();
+                    clearOverlayInputState();
+                    overlayCodeEdit = null;
+                    overlayImeService = null;
+                    if (activePhraseOverlay == pw) activePhraseOverlay = null;
+                });
+                pw.showAtLocation(showAnchor, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, 0);
+            }
             setOverlayActiveField(wordsEdit);
             wrapOverlayConnections(svc);
             wordsEdit.requestFocus();
@@ -2435,10 +3536,14 @@ public final class Hook extends XposedModule {
             final EditText focusTarget = wordsEdit;
             new Handler(Looper.getMainLooper()).postDelayed(() -> {
                 try {
-                    if (pw.isShowing()) {
+                    if (isPhraseOverlayShowing()) {
                         focusTarget.requestFocus();
+                        focusTarget.requestFocusFromTouch();
                         InputMethodManager imm = (InputMethodManager) ctx.getSystemService(Context.INPUT_METHOD_SERVICE);
                         if (imm != null) imm.showSoftInput(focusTarget, InputMethodManager.SHOW_IMPLICIT);
+                        Log.i(TAG, "overlay focus state focused=" + focusTarget.isFocused()
+                                + " windowFocus=" + focusTarget.hasWindowFocus()
+                                + " focusableTouch=" + focusTarget.isFocusableInTouchMode());
                     }
                 } catch (Throwable t) {
                     Log.e(TAG, "overlay focus request failed", t);
@@ -2455,7 +3560,7 @@ public final class Hook extends XposedModule {
             Method m = findMethod(InputMethodService.class, "getCurrentInputConnection", 0);
             hook(m).setId("xiaoai-overlay-input-connection").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                 Object result = chain.proceed();
-                if (overlayActiveField != null && activePhraseOverlay != null) {
+                if (overlayActiveField != null && isPhraseOverlayShowing()) {
                     try {
                         if (result instanceof OverlayInputConnection) return result;
                         return new OverlayInputConnection((InputConnection) result, svc);
@@ -2475,7 +3580,7 @@ public final class Hook extends XposedModule {
             hook(infoM).setId("xiaoai-overlay-editor-info").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                 Object result = chain.proceed();
                 EditText et = overlayActiveField;
-                if (et != null && activePhraseOverlay != null && svc != null) {
+                if (et != null && isPhraseOverlayShowing() && svc != null) {
                     try {
                         EditorInfo ei = new EditorInfo();
                         ei.inputType = et.getInputType();
@@ -2501,7 +3606,7 @@ public final class Hook extends XposedModule {
             if (declared != null && declared.getDeclaringClass() != InputMethodService.class) {
                 hook(declared).setId("xiaoai-overlay-input-connection-svc").setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                     Object result = chain.proceed();
-                    if (overlayActiveField != null && activePhraseOverlay != null) {
+                    if (overlayActiveField != null && isPhraseOverlayShowing()) {
                         try {
                             if (result instanceof OverlayInputConnection) return result;
                             return new OverlayInputConnection((InputConnection) result, svc);
@@ -2559,6 +3664,95 @@ public final class Hook extends XposedModule {
         overlaySavedConnFields.clear();
     }
 
+    private static boolean isOverlayMainThread() {
+        return Looper.myLooper() == Looper.getMainLooper();
+    }
+
+    private static void runOverlayOnMain(Runnable action) {
+        if (action == null) return;
+        if (isOverlayMainThread()) {
+            action.run();
+        } else {
+            new Handler(Looper.getMainLooper()).post(action);
+        }
+    }
+
+    private static void attachOverlayFieldMenu(final EditText et) {
+        if (et == null) return;
+        et.setOnLongClickListener(v -> {
+            try {
+                final PopupMenu menu = new PopupMenu(et.getContext(), et);
+                menu.getMenu().add(0, android.R.id.paste, 0, "粘贴");
+                menu.getMenu().add(0, android.R.id.copy, 1, "复制");
+                menu.getMenu().add(0, android.R.id.cut, 2, "剪切");
+                menu.getMenu().add(0, android.R.id.selectAll, 3, "全选");
+                menu.setOnMenuItemClickListener(item -> {
+                    final int id = item.getItemId();
+                    runOverlayOnMain(() -> performOverlayFieldAction(et, id));
+                    return true;
+                });
+                menu.show();
+                return true;
+            } catch (Throwable t) {
+                Log.e(TAG, "overlay long press menu failed", t);
+                return false;
+            }
+        });
+    }
+
+    private static void pasteIntoOverlayField(EditText et) {
+        if (et == null) return;
+        try {
+            ClipboardManager cm = (ClipboardManager) et.getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) return;
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() <= 0) return;
+            CharSequence text = clip.getItemAt(0).coerceToText(et.getContext());
+            if (text == null || text.length() == 0) return;
+            overlayCommitText(et, text.toString(), 1);
+        } catch (Throwable t) {
+            Log.e(TAG, "overlay paste failed", t);
+        }
+    }
+
+    private static void performOverlayFieldAction(EditText et, int id) {
+        if (et == null) return;
+        try {
+            setOverlayActiveField(et);
+            if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+                pasteIntoOverlayField(et);
+                return;
+            }
+            if (id == android.R.id.selectAll) {
+                Editable ed = et.getText();
+                if (ed != null) Selection.setSelection(ed, 0, ed.length());
+                return;
+            }
+            if (id == android.R.id.copy || id == android.R.id.cut) {
+                int selStart = et.getSelectionStart();
+                int selEnd = et.getSelectionEnd();
+                int s = Math.max(0, Math.min(selStart, selEnd));
+                int e = Math.max(selStart, selEnd);
+                Editable ed = et.getText();
+                if (ed == null) return;
+                e = Math.min(e, ed.length());
+                if (e <= s) return;
+                String selected = overlayTextRange(et, s, e);
+                ClipboardManager cm = (ClipboardManager) et.getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("phrase", selected));
+                if (id == android.R.id.cut) {
+                    clearOverlayComposing(et);
+                    ed.delete(s, e);
+                    et.setSelection(Math.min(s, ed.length()));
+                }
+                return;
+            }
+            et.onTextContextMenuItem(id);
+        } catch (Throwable t) {
+            Log.e(TAG, "overlay field action failed id=" + id, t);
+        }
+    }
+
     private static void clearOverlayComposing(EditText et) {
         try {
             if (et != null && overlayComposingSpan != null && overlayComposingField == et) {
@@ -2603,8 +3797,13 @@ public final class Hook extends XposedModule {
         }
     }
 
-    private static boolean overlayCommitText(EditText et, CharSequence text, int newCursorPosition) {
+    private static boolean overlayCommitText(final EditText et, final CharSequence text, final int newCursorPosition) {
         if (et == null) return false;
+        if (!isOverlayMainThread()) {
+            final String copy = text == null ? null : text.toString();
+            runOverlayOnMain(() -> overlayCommitText(et, copy, newCursorPosition));
+            return true;
+        }
         try {
             Editable ed = et.getText();
             if (ed == null) return false;
@@ -2627,6 +3826,10 @@ public final class Hook extends XposedModule {
             clearOverlayComposing(et);
             ed.replace(start, end, str);
             overlaySetCursor(et, start, str.length(), newCursorPosition);
+            if (str.length() > 0 && overlayClearedField == et) {
+                overlayClearedBackup = null;
+                overlayClearedField = null;
+            }
             return true;
         } catch (Throwable t) {
             Log.e(TAG, "overlay commitText failed", t);
@@ -2634,8 +3837,13 @@ public final class Hook extends XposedModule {
         }
     }
 
-    private static boolean overlaySetComposingText(EditText et, CharSequence text, int newCursorPosition) {
+    private static boolean overlaySetComposingText(final EditText et, final CharSequence text, final int newCursorPosition) {
         if (et == null) return false;
+        if (!isOverlayMainThread()) {
+            final String copy = text == null ? null : text.toString();
+            runOverlayOnMain(() -> overlaySetComposingText(et, copy, newCursorPosition));
+            return true;
+        }
         try {
             Editable ed = et.getText();
             if (ed == null) return false;
@@ -2680,14 +3888,22 @@ public final class Hook extends XposedModule {
         }
     }
 
-    private static boolean overlayFinishComposing(EditText et) {
+    private static boolean overlayFinishComposing(final EditText et) {
         if (et == null) return false;
+        if (!isOverlayMainThread()) {
+            runOverlayOnMain(() -> overlayFinishComposing(et));
+            return true;
+        }
         clearOverlayComposing(et);
         return true;
     }
 
-    private static boolean overlayDeleteSurrounding(EditText et, int beforeLength, int afterLength) {
+    private static boolean overlayDeleteSurrounding(final EditText et, final int beforeLength, final int afterLength) {
         if (et == null) return false;
+        if (!isOverlayMainThread()) {
+            runOverlayOnMain(() -> overlayDeleteSurrounding(et, beforeLength, afterLength));
+            return true;
+        }
         try {
             Editable ed = et.getText();
             if (ed == null) return false;
@@ -2697,6 +3913,12 @@ public final class Hook extends XposedModule {
             int end = Math.max(selStart, selEnd);
             if (start > ed.length()) start = ed.length();
             if (end > ed.length()) end = ed.length();
+            if (end > start) {
+                clearOverlayComposing(et);
+                ed.delete(start, end);
+                et.setSelection(Math.min(start, ed.length()));
+                return true;
+            }
             int removed = 0;
             if (beforeLength > 0 && start > 0) {
                 int delStart = Math.max(0, start - beforeLength);
@@ -2769,7 +3991,9 @@ public final class Hook extends XposedModule {
             try {
                 int sel = Math.max(0, et.getSelectionStart());
                 int start = n <= 0 ? 0 : Math.max(0, sel - n);
-                return overlayTextRange(et, start, sel);
+                CharSequence out = overlayTextRange(et, start, sel);
+                if (n >= 100) Log.i(TAG, "overlay getTextBeforeCursor n=" + n + " len=" + out.length());
+                return out;
             } catch (Throwable ignored) {
                 return "";
             }
@@ -2805,6 +4029,27 @@ public final class Hook extends XposedModule {
         }
 
         @Override
+        public SurroundingText getSurroundingText(int beforeLength, int afterLength, int flags) {
+            EditText et = field();
+            if (et == null) return super.getSurroundingText(beforeLength, afterLength, flags);
+            try {
+                Editable ed = et.getText();
+                if (ed == null) return null;
+                int len = ed.length();
+                int selStart = Math.max(0, Math.min(len, et.getSelectionStart()));
+                int selEnd = Math.max(0, Math.min(len, et.getSelectionEnd()));
+                int s = Math.min(selStart, selEnd);
+                int e = Math.max(selStart, selEnd);
+                int start = beforeLength <= 0 ? s : Math.max(0, s - beforeLength);
+                int end = afterLength <= 0 ? e : Math.min(len, e + afterLength);
+                String text = ed.subSequence(start, end).toString();
+                return new SurroundingText(text, selStart - start, selEnd - start, start);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        @Override
         public int getCursorCapsMode(int reqModes) {
             EditText et = field();
             if (et == null) return super.getCursorCapsMode(reqModes);
@@ -2822,6 +4067,7 @@ public final class Hook extends XposedModule {
         public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
             EditText et = field();
             if (et == null) return super.getExtractedText(request, flags);
+            Log.i(TAG, "overlay getExtractedText flags=" + flags);
             try {
                 Editable ed = et.getText();
                 ExtractedText out = new ExtractedText();
@@ -2849,13 +4095,19 @@ public final class Hook extends XposedModule {
         public boolean setComposingText(CharSequence text, int newCursorPosition) {
             EditText et = field();
             if (et == null) return super.setComposingText(text, newCursorPosition);
+            Log.i(TAG, "overlay setComposingText len=" + (text == null ? 0 : text.length())
+                    + " field=" + (et == overlayCodeEdit ? "code" : "words"));
             return overlaySetComposingText(et, text, newCursorPosition);
         }
 
         @Override
-        public boolean setComposingRegion(int start, int end) {
-            EditText et = field();
+        public boolean setComposingRegion(final int start, final int end) {
+            final EditText et = field();
             if (et == null) return super.setComposingRegion(start, end);
+            if (!isOverlayMainThread()) {
+                runOverlayOnMain(() -> setComposingRegion(start, end));
+                return true;
+            }
             try {
                 Editable ed = et.getText();
                 if (ed == null) return true;
@@ -2888,13 +4140,21 @@ public final class Hook extends XposedModule {
         public boolean deleteSurroundingText(int beforeLength, int afterLength) {
             EditText et = field();
             if (et == null) return super.deleteSurroundingText(beforeLength, afterLength);
+            Log.i(TAG, "overlay deleteSurrounding before=" + beforeLength + " after=" + afterLength
+                    + " field=" + (et == overlayCodeEdit ? "code" : "words"));
             return overlayDeleteSurrounding(et, beforeLength, afterLength);
         }
 
         @Override
         public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
-            EditText et = field();
+            final EditText et = field();
             if (et == null) return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength);
+            Log.i(TAG, "overlay deleteCodePoints before=" + beforeLength + " after=" + afterLength
+                    + " field=" + (et == overlayCodeEdit ? "code" : "words"));
+            if (!isOverlayMainThread()) {
+                runOverlayOnMain(() -> deleteSurroundingTextInCodePoints(beforeLength, afterLength));
+                return true;
+            }
             try {
                 Editable ed = et.getText();
                 if (ed == null) return true;
@@ -2920,14 +4180,23 @@ public final class Hook extends XposedModule {
         }
 
         @Override
-        public boolean sendKeyEvent(KeyEvent event) {
-            EditText et = field();
+        public boolean sendKeyEvent(final KeyEvent event) {
+            final EditText et = field();
             if (et == null) return super.sendKeyEvent(event);
+            Log.i(TAG, "overlay keyEvent action=" + (event == null ? -1 : event.getAction())
+                    + " code=" + (event == null ? -1 : event.getKeyCode())
+                    + " repeat=" + (event == null ? -1 : event.getRepeatCount()));
+            if (!isOverlayMainThread()) {
+                final KeyEvent copy = event == null ? null : new KeyEvent(event);
+                runOverlayOnMain(() -> sendKeyEvent(copy));
+                return true;
+            }
             try {
                 if (event == null) return false;
                 int code = event.getKeyCode();
                 if (event.getAction() == KeyEvent.ACTION_DOWN) {
                     if (code == KeyEvent.KEYCODE_DEL) {
+                        noteOverlayBackspaceTouch();
                         return overlayDeleteSurrounding(et, 1, 0);
                     }
                     if (code == KeyEvent.KEYCODE_FORWARD_DEL) {
@@ -2952,13 +4221,28 @@ public final class Hook extends XposedModule {
         public boolean performEditorAction(int editorAction) {
             EditText et = field();
             if (et == null) return super.performEditorAction(editorAction);
+            Log.i(TAG, "overlay editorAction=" + editorAction);
             return true;
         }
 
         @Override
-        public boolean setSelection(int start, int end) {
+        public boolean performContextMenuAction(int id) {
             EditText et = field();
+            if (et == null) return super.performContextMenuAction(id);
+            Log.i(TAG, "overlay contextMenuAction=" + id);
+            final int actionId = id;
+            runOverlayOnMain(() -> performOverlayFieldAction(et, actionId));
+            return true;
+        }
+
+        @Override
+        public boolean setSelection(final int start, final int end) {
+            final EditText et = field();
             if (et == null) return super.setSelection(start, end);
+            if (!isOverlayMainThread()) {
+                runOverlayOnMain(() -> setSelection(start, end));
+                return true;
+            }
             try {
                 Editable ed = et.getText();
                 int len = ed == null ? 0 : ed.length();
@@ -2971,9 +4255,14 @@ public final class Hook extends XposedModule {
             }
         }
 
-        public boolean replaceText(int start, int end, CharSequence text) {
-            EditText et = field();
+        public boolean replaceText(final int start, final int end, final CharSequence text) {
+            final EditText et = field();
             if (et == null) return false;
+            if (!isOverlayMainThread()) {
+                final String copy = text == null ? null : text.toString();
+                runOverlayOnMain(() -> replaceText(start, end, copy));
+                return true;
+            }
             try {
                 Editable ed = et.getText();
                 if (ed == null) return true;
@@ -3084,7 +4373,7 @@ public final class Hook extends XposedModule {
         return d;
     }
 
-    private static void decorateInputMethodPhraseItem(Object holder) throws Exception {
+    private static void decorateInputMethodPhraseItem(Object adapterObj, Object holder, int position) throws Exception {
         Field textField = findField(holder.getClass(), "textItem");
         Field itemField = findField(holder.getClass(), "itemLayout");
         if (textField == null || itemField == null) return;
@@ -3096,15 +4385,9 @@ public final class Hook extends XposedModule {
         TextView textItem = (TextView) textObj;
         LinearLayout itemLayout = (LinearLayout) itemObj;
         Context ctx = itemLayout.getContext();
-        String words = textItem.getText() == null ? "" : textItem.getText().toString();
-        Map<String, String> codeToPhrase = loadPhrases();
-        String code = null;
-        for (Map.Entry<String, String> e : codeToPhrase.entrySet()) {
-            if (words.equals(e.getValue())) {
-                code = e.getKey();
-                break;
-            }
-        }
+        String words = normalizePhrase(textItem.getText() == null ? "" : textItem.getText().toString());
+        long phraseId = readAdapterEntityId(adapterObj, position, "mPhraseList");
+        String code = resolveCodeForPhrase(phraseId, words);
         View existing = itemLayout.findViewWithTag("xiaoai_phrase_code_badge");
         if (textItem.getLayoutParams() instanceof LinearLayout.LayoutParams) {
             LinearLayout.LayoutParams tlp = (LinearLayout.LayoutParams) textItem.getLayoutParams();
@@ -3156,6 +4439,8 @@ public final class Hook extends XposedModule {
         TextView codeView = new TextView(ctx);
         codeView.setText(code);
         codeView.setTextSize(12);
+        codeView.setIncludeFontPadding(false);
+        codeView.setGravity(Gravity.CENTER);
         codeView.setTextColor(night ? Color.rgb(150, 190, 255) : Color.rgb(59, 123, 246));
         codeView.setPadding(dp(ctx, 6), dp(ctx, 2), dp(ctx, 6), dp(ctx, 2));
         codeView.setBackground(bg);
@@ -3165,7 +4450,10 @@ public final class Hook extends XposedModule {
         TextView label = new TextView(ctx);
         label.setText("输入码");
         label.setTextSize(12);
+        label.setIncludeFontPadding(false);
+        label.setGravity(Gravity.CENTER);
         label.setTextColor(night ? Color.rgb(160, 160, 160) : Color.rgb(130, 130, 130));
+        label.setPadding(0, dp(ctx, 2), 0, dp(ctx, 2));
         LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         labelLp.leftMargin = dp(ctx, 6);

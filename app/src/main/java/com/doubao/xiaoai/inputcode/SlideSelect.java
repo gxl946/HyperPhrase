@@ -700,6 +700,10 @@ final class SlideSelect {
 
         @Override
         public boolean dispatchTouchEvent(MotionEvent ev) {
+            try {
+                Hook.observeOverlayImeTouch(ev);
+            } catch (Throwable ignored) {
+            }
             if (pressPending || pressTriggered) {
                 return handleTrackedTouch(ev, orig);
             }

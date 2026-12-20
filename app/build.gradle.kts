@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.gxl946.hyperphrase"
         minSdk = 33
         targetSdk = 35
-        versionCode = 39
-        versionName = "1.1.28"
+        versionCode = 81
+        versionName = "1.1.70"
     }
 
     signingConfigs {

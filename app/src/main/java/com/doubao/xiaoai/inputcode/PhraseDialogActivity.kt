@@ -30,7 +30,18 @@ class PhraseDialogActivity : ComponentActivity() {
                 WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         )
         val initialWords = intent.getStringExtra("words")?.trim().orEmpty()
-        val editing = if (initialWords.isEmpty()) null else findEntry(initialWords)
+        val initialCode = intent.getStringExtra("code")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val passedId = intent.getLongExtra("edit_id", 0L)
+        val editing = if (passedId > 0L || initialWords.isNotEmpty()) {
+            val base = findEntry(initialWords)
+            PhraseEntry(
+                if (passedId > 0L) passedId else base.id,
+                initialWords,
+                if (initialCode.isNotEmpty()) initialCode else base.code,
+            )
+        } else {
+            null
+        }
         setContent {
             XiaoAiTheme {
                 Scaffold(
